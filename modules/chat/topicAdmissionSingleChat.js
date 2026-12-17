@@ -1,4 +1,5 @@
 import { createSingleChatRequestOrchestrator } from './singleChatRequestOrchestrator.js';
+import { normalizeContextUsage } from './streamTransientHistory.js';
 
 export const DEFAULT_TOPIC_REPLY_INVITE = '[系统提示:] 话题中有新的伙伴留言，现在请结合上下文回应。需要回信时可自行调用 TopicSponsor；无需回信时正常回复即可。';
 
@@ -41,14 +42,18 @@ export async function prepareTopicAdmissionSingleChat({
                 message: {
                     id: messageId, role: 'assistant', name: agentConfig.name, agentId, topicId,
                     admissionToken: request.token, context,
+                    // 记下回的是哪条用户消息：发出后很快按停止时连同它一起撤回（mainChatSendOwner）
+                    ...(currentUserMessageId ? { replyToMessageId: currentUserMessageId } : {}),
                     avatarUrl: context.avatarUrl, avatarColor: context.avatarColor,
                     content: '', isThinking: true, timestamp: Date.now(),
                 },
             });
             const result = await orchestrator.sendPrepared(prepared, settings);
             if (prepared.modelConfig.stream === true) {
+                // 用户按停止、页面已在本地收尾（并放开了话题），首包前断开不算失败
+                if (result?.aborted === true) return;
                 if (!result?.streamingStarted || result.streamError) {
-                    throw new Error(result?.errorDetail || result?.error || '流式启动失败');
+                    throw new Error(result?.error || '流式启动失败');
                 }
                 // StreamCoordinator persists the response and releases admissionToken.
                 return;
@@ -64,6 +69,8 @@ export async function prepareTopicAdmissionSingleChat({
                 content: response.choices[0].message.content,
                 timestamp: Date.now(), finishReason: 'completed', isThinking: false,
             };
+            const contextUsage = normalizeContextUsage(response.usage);
+            if (contextUsage) message.contextUsage = contextUsage;
             await persistAssistant(request.scope, message);
             const released = await api.topicAdmissionRelease(request.scope, request.token, { saved: true });
             if (!released?.success) throw new Error(released?.error || released?.code || '入场租约释放失败');

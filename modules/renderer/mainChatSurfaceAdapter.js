@@ -3,8 +3,11 @@ import { createStreamConsumerRegistry } from '../chat/streamConsumerRegistry.js'
 import { createVcpStreamBridge } from '../chat/vcpStreamBridge.js';
 import { createMainChatStreamConsumer } from './mainChatStreamConsumer.js';
 import { isSideChatChildTopicId } from '../chat/sideChatSessionService.js';
+import { notifyDesktopTaskOutcome } from './desktopTaskNotificationNotifier.js';
 
-function createStreamCapabilities(root, services) {
+import { createUnsavedReplyRecovery } from './unsavedReplyRecovery.js';
+
+function createStreamCapabilities(root, services, recovery) {
     const required = ['streamProjection', 'historyPersistence', 'messageRenderer', 'getSelection', 'getTopicId'];
     for (const name of required) {
         if (!services?.[name]) throw new TypeError(`MainChatSurfaceAdapter requires stream service: ${name}`);
@@ -12,7 +15,13 @@ function createStreamCapabilities(root, services) {
     const ownerDocument = root.ownerDocument;
     const reportError = services.reportError || console.error;
     return Object.freeze({
-        start: message => services.streamProjection.startStreamingMessage(message),
+        async start(message) {
+            const projected = await services.streamProjection.startStreamingMessage(message);
+            // Group replies arrive via IPC rather than the local send flow.
+            // Refresh the composer once the stream is registered.
+            services.notifySendStateChanged?.();
+            return projected;
+        },
         append: (messageId, chunk, context, operationId) => services.streamProjection.appendStreamChunk(messageId, chunk, context, operationId),
         projectTerminal: (messageId, finishReason, context, payload) => (
             services.streamProjection.projectStreamTerminal(messageId, finishReason, context, payload)
@@ -21,6 +30,7 @@ function createStreamCapabilities(root, services) {
             try {
                 return await services.historyPersistence.commit(projected);
             } catch (error) {
+                recovery.retain(projected, error);
                 const context = projected?.context;
                 if (context?.admissionToken && context.agentId && context.topicId) {
                     try {
@@ -37,9 +47,16 @@ function createStreamCapabilities(root, services) {
             }
         },
         setPersistenceState(messageId, state, error = '') {
-            const messageItem = root.querySelector(`.message-item[data-message-id="${messageId}"]`);
+            const messageItem = root.querySelector(`.message-item[data-message-id="${messageId}"]`)
+                || ownerDocument.querySelector(`.message-item[data-message-id="${messageId}"]`);
             if (!messageItem) return;
             messageItem.dataset.vcpPersistenceState = state;
+            if (state === 'saved' || state === 'unsaved') {
+                delete messageItem.dataset.vcpTerminalPersisting;
+                if (typeof CustomEvent === 'function') {
+                    messageItem.dispatchEvent(new CustomEvent('vcp:persistence-settled', { detail: { state } }));
+                }
+            }
             if (state === 'unsaved') {
                 messageItem.dataset.vcpPersistenceError = String(error || '持久化失败');
                 messageItem.setAttribute('aria-label', '消息尚未保存');
@@ -52,6 +69,7 @@ function createStreamCapabilities(root, services) {
         },
         dispatchTerminal: detail => services.dispatchTerminal?.(detail),
         onProjectionSettled(value) {
+            services.onLiveStreamPressure?.({ messageId: value?.messageId, context: value?.context, active: false });
             const terminal = value?.terminal;
             const event = terminal
                 ? { type: terminal.kind === 'completed' ? 'completed' : terminal.kind, messageId: value.messageId, context: value.context }
@@ -59,6 +77,7 @@ function createStreamCapabilities(root, services) {
             services.notifySendStateChanged?.({ ...value, event });
         },
         async onSettled(value) {
+            services.onLiveStreamPressure?.({ messageId: value?.messageId, context: value?.context, active: false });
             services.chatManager?.abandonStreamContextCompaction?.(value);
             services.notifySendStateChanged?.(value);
             if (value.event?.type !== 'failed') return;
@@ -117,17 +136,48 @@ function createStreamCapabilities(root, services) {
                 finishReason: finalized?.finishReason || terminal.finishReason || terminal.kind,
                 error: terminal.error || null,
             })));
+            const finishReason = finalized?.finishReason || terminal.finishReason || terminal.kind;
+            if (!isSideChatChildTopicId(finalizedContext?.topicId) && terminal.kind !== 'cancelled' && finishReason !== 'cancelled' && typeof notifyDesktopTaskOutcome === 'function') {
+                const bridgeApi = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
+                void notifyDesktopTaskOutcome({
+                    api: bridgeApi,
+                    status: terminal.kind === 'failed' ? 'failed' : 'completed',
+                    messageId,
+                    context: finalizedContext,
+                    content: finalizedContent,
+                    error: terminal.error || null,
+                    isActiveTopic: Boolean(relevant),
+                    selectedItem: selected,
+                });
+            }
             const results = await Promise.allSettled(effects);
             await services.chatManager?.finishStreamContextCompaction?.({ messageId, context: finalizedContext });
             results.forEach(result => {
                 if (result.status === 'rejected') reportError('[MainChatSurfaceAdapter] post-commit side effect failed', result.reason);
             });
         },
-        renderError({ event, context }) {
+        renderError({ event, context, messageId }) {
+            const bridgeApi = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
             const selected = services.getSelection();
-            const relevant = context && selected
+            const isActiveTopic = Boolean(
+                context
+                && selected
                 && (context.groupId ? context.groupId === selected.id : context.agentId === selected.id)
-                && context.topicId === services.getTopicId();
+                && context.topicId === services.getTopicId()
+            );
+            if (!event?.outcome?.transport?.cancelled && typeof notifyDesktopTaskOutcome === 'function') {
+                void notifyDesktopTaskOutcome({
+                    api: bridgeApi,
+                    status: 'failed',
+                    messageId: messageId || event?.messageId || '',
+                    context,
+                    error: event?.outcome?.transport?.error || event?.outcome?.persistence?.error,
+                    isActiveTopic,
+                    selectedItem: selected,
+                });
+            }
+            if (event.outcome?.persistence?.error && recovery.has(context, messageId)) return;
+            const relevant = isActiveTopic;
             if (!relevant) return;
             const error = event.outcome?.transport?.error?.message
                 || event.outcome?.transport?.error
@@ -181,12 +231,16 @@ export function createMainChatSurfaceAdapter({
         cancelStreamAdmissionRelay: messageId => streamServices.chatManager?.cancelStreamAdmissionRelay?.(messageId),
         cancelStreamCapability: (messageId, reason) => bridge.cancelOperation(messageId, reason),
     });
-    const streamCapabilities = createStreamCapabilities(root, streamServices);
+    const recovery = createUnsavedReplyRecovery(root, streamServices);
+    const streamCapabilities = createStreamCapabilities(root, streamServices, recovery);
     const bridge = createVcpStreamBridge({
         createConsumer: initialEvent => createMainChatStreamConsumer(initialEvent, {
             ...streamCapabilities,
             resolveProjection: messageId => streamRoutes.claim(messageId),
-            onStreamContextGrowth: value => streamServices.chatManager?.prepareStreamCompressionReady?.(value),
+            onStreamContextGrowth: value => {
+                streamServices.onLiveStreamPressure?.({ ...value, active: true });
+                return streamServices.chatManager?.prepareStreamCompressionReady?.(value);
+            },
             onToolReturnBoundary: value => streamServices.chatManager?.checkStreamContextBudget?.({
                 ...value,
                 cancelStream: (messageId, reason) => bridge.cancelOperation(messageId, reason),
@@ -229,6 +283,7 @@ export function createMainChatSurfaceAdapter({
             ownerWindow?.removeEventListener?.('beforeunload', unloadHandler);
             streamRoutes.dispose();
             await bridge.dispose();
+            recovery.dispose();
             await surface.dispose();
             await onDispose?.();
         },

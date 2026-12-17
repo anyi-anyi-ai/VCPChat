@@ -14,9 +14,10 @@ const cloneReadOnly = value => {
  * Owns the main chat's current selection without exposing mutable globals.
  * onHistoryChange 在每次写入当前记录后调用（不带参数），用来发布「记录改了」。
  */
-export function createMainChatStateAuthority(initial = {}, { onHistoryChange = null } = {}) {
+export function createMainChatStateAuthority(initial = {}, { onHistoryChange = null, onSelectionChange = null } = {}) {
     let selectedItem = freezeSelection(initial.selectedItem);
     let topicId = initial.topicId ?? null;
+    let conversationRevision = 0;
     let history = Array.isArray(initial.history) ? [...initial.history] : [];
 
     const snapshot = () => Object.freeze({ selectedItem, topicId, history: Object.freeze([...history]) });
@@ -36,14 +37,20 @@ export function createMainChatStateAuthority(initial = {}, { onHistoryChange = n
     const selectedItemRef = Object.freeze({
         get: () => selectedItem,
         set(value) {
-            selectedItem = freezeSelection(value);
+            const next = freezeSelection(value);
+            if (next.id !== selectedItem.id || next.type !== selectedItem.type) conversationRevision++;
+            selectedItem = next;
+            try { onSelectionChange?.(); } catch (error) { console.error('[MainChatState] selection listener failed:', error); }
             return selectedItem;
         },
     });
     const topicIdRef = Object.freeze({
         get: () => topicId,
         set(value) {
-            topicId = value ?? null;
+            const next = value ?? null;
+            if (next !== topicId) conversationRevision++;
+            topicId = next;
+            try { onSelectionChange?.(); } catch (error) { console.error('[MainChatState] topic listener failed:', error); }
             return topicId;
         },
     });
@@ -54,6 +61,7 @@ export function createMainChatStateAuthority(initial = {}, { onHistoryChange = n
         snapshot,
         selectedItemRef,
         topicIdRef,
+        getConversationRevision: () => conversationRevision,
         setSelectedItem(value) {
             return selectedItemRef.set(value);
         },

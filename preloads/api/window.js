@@ -39,11 +39,13 @@ module.exports = {
         isWindowPinned: invoke('is-window-pinned').roles('utility'),
         onWindowPinnedChanged: on('window-pinned-changed').roles('utility'),
         minimizeToTray: send('minimize-to-tray').roles('chat', 'utility'),
+        requestMainWindowClose: invoke('request-main-window-close', 'intent').roles('chat'),
         closeApp: send('close-app').roles('chat'),
         windowReady: send('window-lifecycle:ready', (appId, payload = {}) => [{ appId, ...payload }]).roles('utility'),
 
         sendToggleNotificationsSidebar: send('toggle-notifications-sidebar').roles('chat', 'utility'),
         onDoToggleNotificationsSidebar: onSignal('do-toggle-notifications-sidebar').roles('chat', 'utility'),
         openAdminPanel: invoke('open-admin-panel').roles('chat', 'utility'),
+        desktopTaskNotify: invoke('desktop-task-notify', 'payload').roles('chat'),
     },
 };

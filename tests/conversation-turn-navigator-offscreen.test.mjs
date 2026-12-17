@@ -92,6 +92,30 @@ test('navigator mounted after eviction reads bounded snapshots with unchanged fi
     } finally { f.close(); }
 });
 
+test('preview skips leading decoration, preserves literal code and stops before the third paragraph', () => {
+    const f = fixture();
+    try {
+        const body = f.items[0].firstChild;
+        body.innerHTML = '<style>.card { color: red }</style><div style="color:red">'
+            + '<details>hidden</details><span> 标</span><b>题\n</b><i> \n</i>'
+            + '<code>&lt;div&gt; .card { color: red }</code>\n\n<span>tail</span></div>';
+        const tail = body.lastChild.lastChild;
+        tail.matches = () => { throw new Error('walked past paragraph budget'); };
+        body.cloneNode = () => { throw new Error('cloned preview body'); };
+        assert.equal(readMessagePreviewText(f.items[0]), '标题\n\n<div> .card { color: red }');
+    } finally { f.close(); }
+});
+
+test('mounted preview stops walking after its character budget', () => {
+    const f = fixture();
+    try {
+        const body = f.items[0].firstChild;
+        body.innerHTML = `${'甲'.repeat(4096)}<span>tail</span>`;
+        body.lastChild.matches = () => { throw new Error('walked past character budget'); };
+        assert.equal(readMessagePreviewText(f.items[0]), '甲'.repeat(223));
+    } finally { f.close(); }
+});
+
 test('restoration, edits and repeated eviction use current text, including clearing a previous answer', async () => {
     const f = fixture();
     try {
@@ -144,4 +168,61 @@ test('independent roots with the same message IDs never share previews', async (
         assert.equal(a.navigator().getItems()[0].assistantPreview, '答一');
         assert.equal(b.navigator().getItems()[0].assistantPreview, '另一个窗口的回答');
     } finally { a.close(); b.close(); }
+});
+
+test('outline displays snapshot before refresh and discards cross-topic refresh', async () => {
+    const f = fixture(); let topic = 'a', finish;
+    const rows = text => [{id:'m0', role:'user', text}];
+    const nav = createConversationTurnNavigator({ document:f.doc, messagesRoot:f.root,
+        outlineScope:()=>['owner',topic], readOutline: async (_,id,mode) => mode === 'snapshot'
+            ? { rows:rows(id), stale:id==='a' } : new Promise(resolve=>{finish=resolve;}) });
+    try {
+        nav.mount(); await wait(); assert.equal(nav.getItems()[0].userPreview,'a');
+        topic='b'; nav.refresh(); await wait(); finish({rows:rows('late')}); await wait();
+        assert.equal(nav.getItems()[0].userPreview,'b');
+        f.root.prepend(f.items[2]); nav.refresh(); assert.equal(nav.getItems()[0].key,'m2');
+    } finally { nav.dispose(); f.close(); }
+});
+
+test('complete outline renders all bars before DOM and waits for the exact question', async () => {
+    const f = fixture();
+    const scrolls = [];
+    let released = 0;
+    Object.defineProperty(f.root.parentElement, 'scrollHeight', { value: 2500 });
+    f.root.parentElement.scrollTo = options => scrolls.push(options);
+    const mountQuestion = i => {
+        const item = f.doc.createElement('article');
+        item.className = 'message-item user';
+        item.dataset.messageId = `q${i}`;
+        item.textContent = `问题 ${i}`;
+        item.getBoundingClientRect = () => ({ top: i * 24, height: 24 });
+        f.root.append(item);
+    };
+    f.root.replaceChildren();
+    for (let i = 0; i < 10; i++) mountQuestion(i);
+    const rows = Array.from({ length: 100 }, (_, i) => ({ id: `q${i}`, index: i, role: 'user', text: `问题 ${i}` }));
+    const nav = createConversationTurnNavigator({ document: f.doc, messagesRoot: f.root,
+        outlineScope: () => ['owner', 'topic'], readOutline: async () => ({ version: 1, rows }),
+        releaseFollow: () => { released++; } });
+    try {
+        nav.mount();
+        await wait();
+        const target = f.doc.querySelector('[data-turn-key="q79"]');
+        assert.equal(f.doc.querySelectorAll('.vcp-turn-nav-item').length, 100);
+        assert.equal(nav.getItems()[79].userPreview, '问题 79');
+        target.dispatchEvent(new f.dom.window.Event('pointerenter'));
+        await wait();
+        assert.match(f.doc.querySelector('.vcp-turn-nav-card-user').textContent, /问题 79/);
+        nav.jumpTo(79, 'auto');
+        mountQuestion(78);
+        nav.refresh();
+        assert.equal(scrolls.length, 0);
+        mountQuestion(79);
+        nav.refresh();
+        assert.equal(scrolls.length, 1);
+        assert.equal(released, 1, 'a deferred jump releases bottom-follow even near the temporary bottom');
+        assert.ok(scrolls[0].top > 1800);
+        assert.equal(f.doc.querySelector('[data-turn-key="q79"]'), target);
+        assert.equal(f.doc.querySelectorAll('.vcp-turn-nav-item').length, 100);
+    } finally { nav.dispose(); f.close(); }
 });

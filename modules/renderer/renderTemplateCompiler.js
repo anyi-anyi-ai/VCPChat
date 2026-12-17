@@ -4,81 +4,75 @@ import { createMermaidPlaceholderTransform } from '../chat/contentTransforms.js'
 import { transformChartReferences } from '../chat/chartEmbedTransform.js';
 import { replaceToolRequestBlocks, readToolRequestField } from './toolRequestScanner.js';
 import { replaceMarkdownCodeDomains } from './markdownCodeDomainScanner.js';
+import { findMarkdownTableRows, replaceInlineDollarMath } from './inlineDollarMath.js';
 import { collectToolBatchRanges } from './toolBatchRegions.js';
 import { splitToolBatchDomains, composeToolBatchHtml } from './toolBatchDomains.js';
 import { collectClosedToolResultRanges, isToolResultHidden } from './toolResultRegions.js';
 import { sanitizeToolDataHtml } from './toolDataHtml.js';
 import { parseJevToolUse } from './jevToolUse.js';
 import { findMalformedToolFields, describeToolRequestMarkerProblem } from './toolRequestMarkers.js';
+import { escapeHtml as escapeTopicQuoteHtml } from '../ui-system/text-escape.js';
+import { renderDailyNoteCard } from './dailyNoteCard.js';
 
-// Shared synchronous text compiler. No DOM initialization or script execution.
-export function createRenderTemplateCompiler({ mainRendererReferences, contentProcessor, fixEmoticonUrlsInMarkdown = text => text, registerLazyTool, toolResultFullContentMap = new Map() }) {
-function deferToolRequest(_block, source) {
-    const field = key => readToolRequestField(source, key);
-    const name = field('tool_name') || source.match(/<tool_name>([\s\S]*?)<\/tool_name>/i)?.[1]?.trim() || '';
-    if (name.toLowerCase() === 'dailynote') return null;
-    const jev = parseJevToolUse(field('JEV'));
-    const problem = describeToolRequestMarkerProblem({
-        toolName: name,
-        malformedFields: findMalformedToolFields(source),
-        isJev: Boolean(jev),
-        content: source
-    });
-    const displayName = jev?.displayName || problem.displayName;
-    const summarySource = ['command', 'command1', 'path', 'filePath', 'powershell', 'text', 'keys', 'paths', 'file', 'glob', 'query', 'url', 'prompt']
-        .map(key => {
-            const value = field(key);
-            return value ? `${key}:「始」${value.slice(0, 240)}「末」` : '';
-        }).filter(Boolean).join('\n');
-    const id = registerLazyTool({ type: 'request', raw: source, meta: { summarySource, fingerprint: hashStringFNV1a(source) } });
-    const kind = jev ? 'jev-tool-use' : 'tool-use';
-    const hint = problem.hint ? ` <span class="vcp-tool-malformed-hint">${escapeHtml(problem.hint)}</span>` : '';
-    const label = jev ? (displayName ? 'JEVToolUse:' : 'JEVToolUse') : 'VCP-ToolUse:';
-    const nameHtml = displayName ? ` <span class="vcp-tool-name-highlight">${escapeHtml(displayName)}</span>` : '';
-    const bubbleClass = `vcp-tool-use-bubble${jev ? ' vcp-jev-tool-use-bubble' : ''}${problem.isMalformed ? ' is-malformed' : ''}`;
-    return `<div class="${bubbleClass}" data-vcp-block-type="${kind}" data-vcp-preserve-children="true" data-vcp-lazy-tool-id="${id}"><div class="vcp-tool-summary"><span class="vcp-tool-label">${label}</span>${nameHtml}${hint}</div><div class="vcp-tool-details"></div></div>`;
-}
-let contentPipeline, contentRuntime;
-let toolResultContentIdCounter = 0;
-const TOOL_RESULT_TRUNCATE_THRESHOLD = 50000;
-const TOOL_RESULT_TRUNCATE_LINES = 80;
-const escapeHtml = text => contentProcessor.escapeHtml(text);
-const TOOL_REGEX = /(?<!`)<<<\[TOOL_REQUEST\]>>>(.*?)<<<\[END_TOOL_REQUEST\]>>>(?!`)/gs;
-const NOTE_REGEX = /<<<DailyNoteStart>>>(.*?)<<<DailyNoteEnd>>>/gs;
-const TOOL_RESULT_REGEX = /\[\[VCP调用结果信息汇总:(.*?)VCP调用结果结束\]\]/gs;
-const TOOL_CALL_SUMMARY_REGEX = /\[本轮工具调用摘要:\]([\s\S]*?)\[本轮工具调用摘要结束\]/g;
-const BUTTON_CLICK_REGEX = /\[\[点击按钮:(.*?)\]\]/gs;
-const CANVAS_PLACEHOLDER_REGEX = /\{\{VCPChatCanvas\}\}/g;
-const STYLE_REGEX = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
-const HTML_FENCE_CHECK_REGEX = /```\w*\n<!DOCTYPE html>/i;
-const MERMAID_CODE_REGEX = /<code.*?>\s*(flowchart|graph|mermaid)\s+([\s\S]*?)<\/code>/gi;
-const MERMAID_FENCE_REGEX = /```(mermaid|flowchart|graph)[^\S\n]*\n([\s\S]*?)```/g;
-const CODE_FENCE_REGEX = /```[^\n]*([\s\S]*?)```/g;
-const THOUGHT_CHAIN_REGEX = /^[ \t]*\[--- VCP元思考链(?::\s*"([^"]*)")?\s*---\][ \t]*\r?\n([\s\S]*?)^[ \t]*\[--- 元思考链结束 ---\][ \t]*(?:\r?\n|$)/gm;
-const CONVENTIONAL_THOUGHT_REGEX = /^[ \t]*<(think(?:ing)?|thought(?:s)?)>[ \t]*(?:\r?\n)?([\s\S]*?)<\/(?:think(?:ing)?|thought(?:s)?)>[ \t]*(?:\r?\n|$)/gim;
-const ROLE_DIVIDER_REGEX = /<<<\[(END_)?ROLE_DIVIDE_(SYSTEM|ASSISTANT|USER)\]>>>/g;
-const DESKTOP_PUSH_REGEX = /(?<!`)<<<\[DESKTOP_PUSH\]>>>([\s\S]*?)<<<\[DESKTOP_PUSH_END\]>>>(?!`)/gs;
-const DESKTOP_PUSH_PARTIAL_REGEX = /(?<!`)<<<\[DESKTOP_PUSH\]>>>([\s\S]*)$/s; // 流式传输中未闭合的情况
-
-
-const TOOL_RESULT_RAW_HTML_LINE_REGEX = /<!doctype\b|<\/?[A-Za-z][A-Za-z0-9:-]*(?=[\s>/])|<!--|<\?xml\b/i;
-const TOOL_RESULT_DANGEROUS_HTML_REGEX = /<\s*\/?\s*(?:style|script|iframe|object|embed|link|meta|base|form|input|button|textarea|select|option|svg|math|canvas|video|audio|source|track|frame|frameset|html|head|body)\b/i;
-const TOOL_RESULT_COMPLETE_HTML_REGEX = /<!doctype\s+html\b|<\s*html\b|<\s*head\b|<\s*body\b/i;
-const HTML_STYLE_TAG_REGEX = /<style\b/i;
-const FENCE_LINE_REGEX = /^\s*(`{3,}|~{3,})/;
-const FENCE_LANG_LINE_REGEX = /^\s*(`{3,}|~{3,})(.*)$/;
-const TOOL_RESULT_SAFE_MARKDOWN_OPTIONS = Object.freeze({
-    mangle: false,
-    headerIds: false
+// Decode one layer only. The result is escaped as HTML by renderTopicRiverQuote.
+const decodeTopicQuoteText = text => text.replace(/&#(\d{1,5});/g, (entity, digits) => {
+    const code = Number(digits);
+    return code <= 127 || code === 8232 || code === 8233 ? String.fromCharCode(code) : entity;
 });
 
-const TOOL_RESULT_HIDE_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+function parseTopicRiverMarkdown(body) {
+    const rows = [];
+    for (const block of body.split(/\r?\n\r?\n/)) {
+        const [heading, ...lines] = block.split(/\r?\n/);
+        const header = /^#### ([1-9]\d*) · (?:(.+)（(用户|助手|工具结果)）|(用户|助手))$/u.exec(heading);
+        if (!header || header[1] !== String(rows.length + 1)
+            || !lines.length || lines.some(line => line !== '>' && !line.startsWith('> '))) return null;
+        const content = decodeTopicQuoteText(lines.map(line => line.slice(2)).join('\n'));
+        if (!content.trim()) return null;
+        const name = header[2] ? decodeTopicQuoteText(header[2]) : '';
+        const kind = header[3] || header[4];
+        rows.push({ role: kind === '工具结果' ? 'tool' : kind === '用户' ? 'user' : 'assistant',
+            content, ...(name ? { name } : {}) });
+    }
+    return rows;
+}
 
-// 显示/恢复图标（Eye：当前已被隐藏，点击后恢复注入上下文）
-const TOOL_RESULT_SHOW_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+export function extractTopicRiverQuote(text) {
+    if (typeof text !== 'string') return null;
+    let start = -1;
+    for (const version of ['V1', 'V2']) {
+        const marker = `[VCP_TOPIC_RIVER_${version}]`;
+        start = Math.max(start, text.lastIndexOf(`\n\n${marker}`), text.lastIndexOf(`\r\n\r\n${marker}`));
+    }
+    if (start === -1) return null;
+    // Return-address footer stays in the body for its existing display-only filter.
+    const suffix = /^(?:\r?\n){2}\[VCP_TOPIC_RIVER_(V[12])\]\r?\n([\s\S]+?)\r?\n\[\/VCP_TOPIC_RIVER_\1\]((?:\r?\n){2}\[该发言发送自[^\r\n\]]+话题\])?[ \t\r\n]*$/.exec(text.slice(start));
+    if (!suffix) return null;
+    try {
+        const rows = suffix[1] === 'V2'
+            ? parseTopicRiverMarkdown(suffix[2])
+            : suffix[2].split(/\r?\n/).map(line => JSON.parse(line));
+        if (!rows?.length || !rows.every(row => (row?.role === 'user' || row?.role === 'assistant'
+            || (suffix[1] === 'V2' && row?.role === 'tool'))
+            && typeof row.content === 'string' && row.content.trim())) return null;
+        return { source: text.slice(0, start) + (suffix[3] || ''), rows };
+    } catch {
+        return null;
+    }
+}
 
+export function renderTopicRiverQuote(rows) {
+    const body = rows.map(({ role, name, content }) => {
+        const fallback = role === 'tool' ? '工具结果' : role === 'user' ? '用户' : '助手';
+        const label = typeof name === 'string' && name.trim() ? `${name}（${fallback}）` : fallback;
+        const preview = content.trim().split(/\r?\n/, 1)[0];
+        const summary = `${label}：${preview.slice(0, 72)}${preview.length > 72 ? '…' : ''}`;
+        return `<details class="vcp-topic-river-row"><summary class="vcp-topic-river-row-summary">${escapeTopicQuoteHtml(summary)}</summary><div class="vcp-topic-river-text">${escapeTopicQuoteHtml(content)}</div></details>`;
+    }).join('');
+    return `<details class="vcp-topic-river" data-vcp-block-type="topic-river" data-vcp-preserve-children="true"><summary class="vcp-topic-river-summary">随附上下文 · ${rows.length} 条</summary><div class="vcp-topic-river-body">${body}</div></details>`;
+}
 
-function protectLatexBlocks(text) {
+export function protectLatexBlocks(text) {
     const map = new Map();
     let id = 0;
 
@@ -89,115 +83,21 @@ function protectLatexBlocks(text) {
         return placeholder;
     };
 
-    const looksLikeSafeSingleDollarMath = (content) => {
-        const trimmedContent = (content || '').trim();
-        if (!trimmedContent) return false;
-
-        const hasExplicitMathSignal = /\\|[\^_=+\-*/<>]|[A-Za-z]\s*\(|\b(?:lim|sum|int|frac|sqrt|alpha|beta|gamma|theta|lambda|mu|sigma|pi|infty)\b/i.test(trimmedContent);
-        const isSimpleNumericMath = /^[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)(?:\s*(?:%|\\%|‰|°))?$/.test(trimmedContent);
-        const isSimpleIdentifierMath = /^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedContent);
-
-        // 数字开头的候选仍需严格检查，避免把价格与价格单位误当作公式。
-        // `$1$`、`$20\%$`、`$2^n$`、`$1/2$` 等明确闭合数学保持放行；
-        // 真正的价格通常是 `$123` 后接普通文本而没有闭合 `$`。
-        if (/^\d/.test(trimmedContent) && !hasExplicitMathSignal && !isSimpleNumericMath) return false;
-
-        // 路径、模板表达式与 Markdown 表格跨列候选继续排除。
-        // 闭合的 `$x$`、`$n$`、`$abc$` 视为标准行内数学；
-        // 不闭合的 `$PATH` 不会被扫描器选为候选，因此无需按标识符统一拒绝。
-        if (trimmedContent.startsWith('/')) return false;
-        if (trimmedContent.startsWith('{') && trimmedContent.endsWith('}')) return false;
-        if (trimmedContent.includes('|')) return false;
-
-        return hasExplicitMathSignal || isSimpleNumericMath || isSimpleIdentifierMath;
-    };
-
-    const protectInlineDollarMathInText = (source) => {
-        let result = '';
-        let index = 0;
-
-        while (index < source.length) {
-            const openIndex = source.indexOf('$', index);
-            if (openIndex === -1) {
-                result += source.slice(index);
-                break;
-            }
-
-            result += source.slice(index, openIndex);
-
-            const previousChar = source[openIndex - 1] || '';
-            const nextOpenChar = source[openIndex + 1] || '';
-
-            // 开始符不能是转义美元、双美元、单词内部美元。
-            if (previousChar === '\\' || previousChar === '$' || nextOpenChar === '$' || /\w/.test(previousChar)) {
-                result += '$';
-                index = openIndex + 1;
-                continue;
-            }
-
-            let closeIndex = -1;
-            let cursor = openIndex + 1;
-            const newline = source.indexOf('\n', openIndex + 1);
-            const limit = Math.min(source.length, newline < 0 ? source.length : newline, openIndex + 1202);
-            while (cursor < limit) {
-                let dollarIndex = cursor;
-                while (dollarIndex < limit && source[dollarIndex] !== '$') dollarIndex++;
-                if (dollarIndex >= limit) break;
-
-                if (source[dollarIndex - 1] === '\\') {
-                    cursor = dollarIndex + 1;
-                    continue;
-                }
-
-                const nextCloseChar = source[dollarIndex + 1] || '';
-                if (!/\w/.test(nextCloseChar)) {
-                    closeIndex = dollarIndex;
-                    break;
-                }
-
-                cursor = dollarIndex + 1;
-            }
-
-            if (closeIndex === -1) {
-                result += '$';
-                index = openIndex + 1;
-                continue;
-            }
-
-            const content = source.slice(openIndex + 1, closeIndex);
-            if (content.length > 1200 || content.includes('\n') || !looksLikeSafeSingleDollarMath(content)) {
-                // 不安全候选只释放开头 $，不吞掉到下一个 $ 的整段文本；
-                // 这样 "$12.5 ... $2.49 ... $\Delta...$" 不会因价格误配而跳过后续真公式。
-                result += '$';
-                index = openIndex + 1;
-                continue;
-            }
-
-            result += createLatexPlaceholder(`\\(${content.trim()}\\)`);
-            index = closeIndex + 1;
-        }
-
-        return result;
-    };
-
-    const protectInlineDollarMath = (source) => {
-        // HTML 标签是硬边界：美元定界符只能在同一个纯文本片段内闭合。
-        // 这既避免读取 style/data 属性中的 `$`，也避免把
-        // `<strong>$35.50</strong> ... <span>$12.25</span>` 跨元素配成公式。
-        // 仅识别形似真实标签的片段，数学表达式中的比较运算符 `<`、`>` 仍留在文本中。
-        const htmlTagRegex = /<!--[\s\S]*?-->|<\/?[A-Za-z][A-Za-z0-9:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^'"<>])*)?\s*\/?>/g;
+    const protectInlineDollarMath = source => {
+        const tableRows = findMarkdownTableRows(source);
+        const protect = (start, end) => replaceInlineDollarMath(source.slice(start, end),
+            body => createLatexPlaceholder(`\\(${body}\\)`), {
+                isTableRow: offset => tableRows?.has(source.lastIndexOf('\n', start + offset - 1) + 1),
+            });
+        // HTML 标签和注释是不透明边界；不能把属性中的美元与正文配对。
+        const tags = /<!--[\s\S]*?-->|<\/?[A-Za-z][A-Za-z0-9:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^'"<>])*)?\s*\/?>/g;
         let result = '';
         let cursor = 0;
-        let tagMatch;
-
-        while ((tagMatch = htmlTagRegex.exec(source)) !== null) {
-            result += protectInlineDollarMathInText(source.slice(cursor, tagMatch.index));
-            result += tagMatch[0];
-            cursor = tagMatch.index + tagMatch[0].length;
+        for (const match of source.matchAll(tags)) {
+            result += protect(cursor, match.index) + match[0];
+            cursor = match.index + match[0].length;
         }
-
-        result += protectInlineDollarMathInText(source.slice(cursor));
-        return result;
+        return result + protect(cursor);
     };
 
     // 公式保护与结构修正共享代码域规则，包含行内代码、可变长围栏和波浪号。
@@ -258,14 +158,85 @@ function protectLatexBlocks(text) {
     return { text: processed, map };
 }
 
-function restoreLatexBlocks(html, map) {
+export function restoreLatexBlocks(html, map) {
     if (!map || map.size === 0 || typeof html !== 'string') return html;
 
     // P1-5：单遍恢复 LaTeX 占位符，避免公式数量较多时按占位符多次全 HTML 扫描。
     return html.replace(/%%LATEX_BLOCK_(\d+)%%/g, (placeholder) => {
-        return map.get(placeholder) ?? placeholder;
+        const original = map.get(placeholder);
+        return original === undefined
+            ? placeholder
+            : original.replace(/</g, '&lt;').replace(/>/g, '&gt;');
     });
 }
+
+// Shared synchronous text compiler. No DOM initialization or script execution.
+export function createRenderTemplateCompiler({ mainRendererReferences, contentProcessor, fixEmoticonUrlsInMarkdown = text => text, registerLazyTool, toolResultFullContentMap = null }) {
+function deferToolRequest(_block, source) {
+    if (!registerLazyTool) return null;
+    const field = key => readToolRequestField(source, key);
+    const name = field('tool_name') || source.match(/<tool_name>([\s\S]*?)<\/tool_name>/i)?.[1]?.trim() || '';
+    if (name.toLowerCase() === 'dailynote') return null;
+    const jev = parseJevToolUse(field('JEV'));
+    const problem = describeToolRequestMarkerProblem({
+        toolName: name,
+        malformedFields: findMalformedToolFields(source),
+        isJev: Boolean(jev),
+        content: source
+    });
+    const displayName = jev?.displayName || problem.displayName;
+    const summarySource = ['command', 'command1', 'path', 'filePath', 'powershell', 'text', 'keys', 'paths', 'file', 'glob', 'query', 'url', 'prompt']
+        .map(key => {
+            const value = field(key);
+            return value ? `${key}:「始」${value.slice(0, 240)}「末」` : '';
+        }).filter(Boolean).join('\n');
+    const id = registerLazyTool({ type: 'request', raw: source, meta: { summarySource, fingerprint: hashStringFNV1a(source) } });
+    const kind = jev ? 'jev-tool-use' : 'tool-use';
+    const hint = problem.hint ? ` <span class="vcp-tool-malformed-hint">${escapeHtml(problem.hint)}</span>` : '';
+    const label = jev ? (displayName ? 'JEVToolUse:' : 'JEVToolUse') : 'VCP-ToolUse:';
+    const nameHtml = displayName ? ` <span class="vcp-tool-name-highlight">${escapeHtml(displayName)}</span>` : '';
+    const bubbleClass = `vcp-tool-use-bubble${jev ? ' vcp-jev-tool-use-bubble' : ''}${problem.isMalformed ? ' is-malformed' : ''}`;
+    return `<div class="${bubbleClass}" data-vcp-block-type="${kind}" data-vcp-preserve-children="true" data-vcp-lazy-tool-id="${id}" data-vcp-tool-request-hash="${hashStringFNV1a(source)}"><div class="vcp-tool-summary"><span class="vcp-tool-label">${label}</span>${nameHtml}${hint}</div><div class="vcp-tool-details"></div></div>`;
+}
+let contentPipeline, contentRuntime;
+let toolResultContentIdCounter = 0;
+const TOOL_RESULT_TRUNCATE_THRESHOLD = 50000;
+const TOOL_RESULT_TRUNCATE_LINES = 80;
+const escapeHtml = text => contentProcessor.escapeHtml(text);
+const TOOL_REGEX = /(?<!`)<<<\[TOOL_REQUEST\]>>>(.*?)<<<\[END_TOOL_REQUEST\]>>>(?!`)/gs;
+const NOTE_REGEX = /<<<DailyNoteStart>>>(.*?)<<<DailyNoteEnd>>>/gs;
+const TOOL_RESULT_REGEX = /\[\[VCP调用结果信息汇总:(.*?)VCP调用结果结束\]\]/gs;
+const TOOL_CALL_SUMMARY_REGEX = /\[本轮工具调用摘要:\]([\s\S]*?)\[本轮工具调用摘要结束\]/g;
+const BUTTON_CLICK_REGEX = /\[\[点击按钮:(.*?)\]\]/gs;
+const CANVAS_PLACEHOLDER_REGEX = /\{\{VCPChatCanvas\}\}/g;
+const STYLE_REGEX = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+const HTML_FENCE_CHECK_REGEX = /```\w*\n<!DOCTYPE html>/i;
+const MERMAID_CODE_REGEX = /<code.*?>\s*(flowchart|graph|mermaid)\s+([\s\S]*?)<\/code>/gi;
+const MERMAID_FENCE_REGEX = /```(mermaid|flowchart|graph)[^\S\n]*\n([\s\S]*?)```/g;
+const CODE_FENCE_REGEX = /```[^\n]*([\s\S]*?)```/g;
+const THOUGHT_CHAIN_REGEX = /^[ \t]*\[--- VCP元思考链(?::\s*"([^"]*)")?\s*---\][ \t]*\r?\n([\s\S]*?)^[ \t]*\[--- 元思考链结束 ---\][ \t]*(?:\r?\n|$)/gm;
+const CONVENTIONAL_THOUGHT_REGEX = /^[ \t]*<(think(?:ing)?|thought(?:s)?)>[ \t]*(?:\r?\n)?([\s\S]*?)<\/(?:think(?:ing)?|thought(?:s)?)>[ \t]*(?:\r?\n|$)/gim;
+const ROLE_DIVIDER_REGEX = /<<<\[(END_)?ROLE_DIVIDE_(SYSTEM|ASSISTANT|USER)\]>>>/g;
+const DESKTOP_PUSH_REGEX = /(?<!`)<<<\[DESKTOP_PUSH\]>>>([\s\S]*?)<<<\[DESKTOP_PUSH_END\]>>>(?!`)/gs;
+const DESKTOP_PUSH_PARTIAL_REGEX = /(?<!`)<<<\[DESKTOP_PUSH\]>>>([\s\S]*)$/s; // 流式传输中未闭合的情况
+
+
+const TOOL_RESULT_RAW_HTML_LINE_REGEX = /<!doctype\b|<\/?[A-Za-z][A-Za-z0-9:-]*(?=[\s>/])|<!--|<\?xml\b/i;
+const TOOL_RESULT_DANGEROUS_HTML_REGEX = /<\s*\/?\s*(?:style|script|iframe|object|embed|link|meta|base|form|input|button|textarea|select|option|svg|math|canvas|video|audio|source|track|frame|frameset|html|head|body)\b/i;
+const TOOL_RESULT_COMPLETE_HTML_REGEX = /<!doctype\s+html\b|<\s*html\b|<\s*head\b|<\s*body\b/i;
+const HTML_STYLE_TAG_REGEX = /<style\b/i;
+const FENCE_LINE_REGEX = /^\s*(`{3,}|~{3,})/;
+const FENCE_LANG_LINE_REGEX = /^\s*(`{3,}|~{3,})(.*)$/;
+const TOOL_RESULT_SAFE_MARKDOWN_OPTIONS = Object.freeze({
+    mangle: false,
+    headerIds: false
+});
+
+const TOOL_RESULT_HIDE_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+
+// 显示/恢复图标（Eye：当前已被隐藏，点击后恢复注入上下文）
+const TOOL_RESULT_SHOW_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+
 
 function escapeRawHtmlOutsideCodeFences(markdownText) {
     if (typeof markdownText !== 'string' || !TOOL_RESULT_RAW_HTML_LINE_REGEX.test(markdownText)) {
@@ -428,7 +399,13 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
         const restoredText = restoreBlocks(rawText || '');
         if (mainRendererReferences.markedInstance) {
             try {
-                return mainRendererReferences.markedInstance.parse(restoredText);
+                const { text: latexProtectedText, map: latexMap } = protectLatexBlocks(restoredText);
+                const sealedMarkdown = escapeRawHtmlOutsideCodeFences(latexProtectedText);
+                const renderedMarkdown = mainRendererReferences.markedInstance.parse(
+                    sealedMarkdown,
+                    TOOL_RESULT_SAFE_MARKDOWN_OPTIONS
+                );
+                return restoreLatexBlocks(renderedMarkdown, latexMap);
             } catch (e) {
                 return escapeHtml(restoredText);
             }
@@ -436,94 +413,6 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
         return escapeHtml(restoredText);
     };
 
-    const getDailyNoteAgentInfo = (source) => {
-        const maid = extractMarkedField(source, /(?:maid|maidName):\s*/i) || '';
-        const valet = extractMarkedField(source, /(?:valet|valetName):\s*/i) || '';
-
-        if (valet) {
-            return {
-                name: valet,
-                type: 'valet',
-                gender: 'male',
-                label: 'Valet',
-                title: "Valet's Diary"
-            };
-        }
-
-        return {
-            name: maid,
-            type: 'maid',
-            gender: 'female',
-            label: 'Maid',
-            title: "Maid's Diary"
-        };
-    };
-
-    const renderDailyNoteCreate = ({ agentName, agentType = 'maid', agentGender = 'female', agentLabel = 'Maid', defaultTitle = "Maid's Diary", date, fileName, folder, diaryContent, diaryTag }) => {
-        let html = `<div class="maid-diary-bubble ${agentType}-diary-bubble" data-vcp-block-type="maid-diary" data-agent-gender="${escapeHtml(agentGender)}" data-vcp-preserve-children="true">`;
-        html += `<div class="diary-header">`;
-        html += `<span class="diary-title">${fileName ? escapeHtml(fileName) : escapeHtml(defaultTitle)}</span>`;
-        if (date) {
-            html += `<span class="diary-date">${escapeHtml(date)}</span>`;
-        }
-        html += `</div>`;
-
-        if (agentName || folder) {
-            html += `<div class="diary-maid-info">`;
-            if (agentName) {
-                html += `<span class="diary-maid-label">${escapeHtml(agentLabel)}:</span> `;
-                html += `<span class="diary-maid-name">${escapeHtml(agentName)}</span>`;
-            }
-            if (folder) {
-                if (agentName) html += ` <span class="diary-meta-separator">·</span> `;
-                html += `<span class="diary-folder-label">Folder:</span> `;
-                html += `<span class="diary-folder-name">${escapeHtml(folder)}</span>`;
-            }
-            html += `</div>`;
-        }
-
-        let diaryBody = diaryContent || '[日记内容解析失败]';
-        if (diaryTag) {
-            diaryBody += `\n\nTag:${diaryTag}`;
-        }
-
-        html += `<div class="diary-content">${renderMarkdownField(diaryBody)}</div>`;
-        html += `</div>`;
-
-        return `\n\n${html}\n\n`;
-    };
-
-    const renderDailyNoteUpdate = ({ agentName, agentType = 'maid', agentGender = 'female', folder, target, replace }) => {
-        const hasTarget = target && target.trim();
-        const hasReplace = replace && replace.trim();
-
-        let html = `<div class="maid-diary-update-bubble ${agentType}-diary-update-bubble" data-vcp-block-type="maid-diary-update" data-agent-gender="${escapeHtml(agentGender)}" data-vcp-preserve-children="true">`;
-        html += `<div class="diary-update-header">`;
-        html += `<span class="diary-update-title">DailyNote Update</span>`;
-        if (agentName || folder) {
-            html += `<span class="diary-update-meta">`;
-            if (agentName) html += `<span class="diary-maid-name">${escapeHtml(agentName)}</span>`;
-            if (agentName && folder) html += ` <span class="diary-meta-separator">·</span> `;
-            if (folder) html += `<span class="diary-folder-name">${escapeHtml(folder)}</span>`;
-            html += `</span>`;
-        }
-        html += `</div>`;
-
-        html += `<div class="diary-update-body">`;
-        html += `<div class="diary-update-side diary-update-before">`;
-        html += `<div class="diary-update-label">A</div>`;
-        html += `<div class="diary-update-content">${hasTarget ? renderMarkdownField(target) : '<em>原文解析失败</em>'}</div>`;
-        html += `</div>`;
-        html += `<div class="diary-update-arrow" aria-hidden="true">→</div>`;
-        html += `<div class="diary-update-side diary-update-after">`;
-        html += `<div class="diary-update-label">B</div>`;
-        html += `<div class="diary-update-content">${hasReplace ? renderMarkdownField(replace) : '<em>替换内容解析失败</em>'}</div>`;
-        html += `</div>`;
-        html += `</div>`;
-        html += `</div>`;
-
-        return `\n\n${html}\n\n`;
-    };
 
     // Process Tool Call Summaries
     const renderToolCallSummaryBlock = (rawContent) => renderToolCallSummaryHtml(restoreBlocks(rawContent || ''));
@@ -578,6 +467,7 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
         // 保护阶段已把「始」「末」字段值转义过一次（日记分支仍按这份交给 Markdown）。
         // 工具气泡在输出处自己转义，必须用原文，否则引号等会显示成 &#039;。
         const source = toolRequestSourceMap?.get(match) ?? content;
+        const requestHash = hashStringFNV1a(source);
         const detectedToolName = extractMarkedField(content, /tool_name:\s*/i);
         const detectedCommand = extractMarkedField(content, /command:\s*/i);
         const detectedJev = parseJevToolUse(extractMarkedField(source, /JEV:\s*/i));
@@ -589,37 +479,27 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
         // 2) 如果没有 create/update 指令，但同时存在 target 和 replace 字段，也按 update 渲染；
         // 3) tool_name 为 DailyNote 且 command 为 create 时渲染为日记创建；
         // 4) 如果没有 create/update 指令，但存在 content 字段，也按 create 渲染。
-        const dailyNoteContent = extractMarkedField(content, /Content:\s*/i);
-        const dailyNoteTarget = extractMarkedField(content, /target:\s*/i);
-        const dailyNoteReplace = extractMarkedField(content, /replace:\s*/i);
+        const dailyNoteContent = extractMarkedField(source, /Content:\s*/i);
+        const dailyNoteTarget = extractMarkedField(source, /target:\s*/i);
+        const dailyNoteReplace = extractMarkedField(source, /replace:\s*/i);
         const isDailyNoteTool = normalizedToolName === 'dailynote';
         const isDailyNoteUpdate = isDailyNoteTool && (normalizedCommand === 'update' || (!normalizedCommand && dailyNoteTarget && dailyNoteReplace));
         const isDailyNoteCreate = isDailyNoteTool && !isDailyNoteUpdate && (normalizedCommand === 'create' || (!normalizedCommand && dailyNoteContent));
 
-        if (isDailyNoteCreate) {
-            const dailyNoteAgent = getDailyNoteAgentInfo(content);
-            return renderDailyNoteCreate({
-                agentName: dailyNoteAgent.name,
-                agentType: dailyNoteAgent.type,
-                agentGender: dailyNoteAgent.gender,
-                agentLabel: dailyNoteAgent.label,
-                defaultTitle: dailyNoteAgent.title,
-                date: extractMarkedField(content, /Date:\s*/i) || '',
-                fileName: extractMarkedField(content, /fileName:\s*/i) || '',
-                folder: extractMarkedField(content, /folder:\s*/i) || '',
-                diaryContent: dailyNoteContent || '[日记内容解析失败]',
-                diaryTag: extractMarkedField(content, /Tag:\s*/i) || ''
-            });
-        } else if (isDailyNoteUpdate) {
-            const dailyNoteAgent = getDailyNoteAgentInfo(content);
-            return renderDailyNoteUpdate({
-                agentName: dailyNoteAgent.name,
-                agentType: dailyNoteAgent.type,
-                agentGender: dailyNoteAgent.gender,
-                folder: extractMarkedField(content, /folder:\s*/i) || '',
-                target: dailyNoteTarget || '',
-                replace: dailyNoteReplace || ''
-            });
+        if (isDailyNoteCreate || isDailyNoteUpdate) {
+            const card = renderDailyNoteCard({
+                command: isDailyNoteUpdate ? 'update' : 'create',
+                maid: extractMarkedField(source, /(?:maid|maidName):\s*/i),
+                valet: extractMarkedField(source, /(?:valet|valetName):\s*/i),
+                date: extractMarkedField(source, /Date:\s*/i),
+                fileName: extractMarkedField(source, /fileName:\s*/i),
+                folder: extractMarkedField(source, /folder:\s*/i),
+                content: dailyNoteContent,
+                tag: extractMarkedField(source, /Tag:\s*/i),
+                target: dailyNoteTarget,
+                replace: dailyNoteReplace,
+            }, renderMarkdownField);
+            return `\n\n${card.replace('<div ', `<div data-vcp-tool-request-hash="${requestHash}" `)}\n\n`;
         } else if (detectedJev) {
             // JEV 是自然语言工具入口的兼容展示分支，不替代既有 tool_name/XML 协议。
             // 显式单引号工具名优先；未显式指定时才展示能力名称。
@@ -629,7 +509,7 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
             const jevNameHtml = detectedJev.displayName
                 ? ` <span class="vcp-tool-name-highlight">${escapeHtml(detectedJev.displayName)}</span>`
                 : '';
-            return `\n\n<div class="vcp-tool-use-bubble vcp-jev-tool-use-bubble" data-vcp-block-type="jev-tool-use" data-vcp-preserve-children="true">` +
+            return `\n\n<div class="vcp-tool-use-bubble vcp-jev-tool-use-bubble" data-vcp-block-type="jev-tool-use" data-vcp-preserve-children="true" data-vcp-tool-request-hash="${requestHash}">` +
                 `<div class="vcp-tool-summary">` +
                 `<span class="vcp-tool-label">${jevLabel}</span>` +
                 jevNameHtml +
@@ -672,7 +552,7 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
              * <template> 的 DocumentFragment 不参与样式、布局、绘制与合成；
              * 点击展开时才将其克隆到 .vcp-tool-details，收起时再次释放。
              */
-            return `\n\n<div class="vcp-tool-use-bubble${malformedClass}" data-vcp-block-type="tool-use" data-vcp-preserve-children="true">` +
+            return `\n\n<div class="vcp-tool-use-bubble${malformedClass}" data-vcp-block-type="tool-use" data-vcp-preserve-children="true" data-vcp-tool-request-hash="${requestHash}">` +
                 `<div class="vcp-tool-summary">` +
                 `<span class="vcp-tool-label">VCP-ToolUse:</span> ` +
                 `<span class="vcp-tool-name-highlight">${escapeHtml(toolName)}</span>` +
@@ -700,7 +580,7 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
         // The rest of the text after "Content:", or the full text if "Content:" is not found
         const diaryContent = contentMatch ? contentMatch[1].trim() : content;
 
-        let html = `<div class="maid-diary-bubble" data-vcp-block-type="maid-diary" data-vcp-preserve-children="true">`;
+        let html = `<div class="maid-diary-bubble" data-vcp-block-type="maid-diary" data-vcp-preserve-children="true" data-vcp-legacy-note-hash="${hashStringFNV1a(match)}">`;
         html += `<div class="diary-header">`;
         html += `<span class="diary-title">Maid's Diary</span>`;
         if (date) {
@@ -715,16 +595,7 @@ function transformSpecialBlocks(text, codeBlockMap, thoughtChainMap = null, tool
             html += `</div>`;
         }
 
-        let processedDiaryContent;
-        if (mainRendererReferences.markedInstance) {
-            try {
-                processedDiaryContent = mainRendererReferences.markedInstance.parse(restoreBlocks(diaryContent));
-            } catch (e) {
-                processedDiaryContent = escapeHtml(restoreBlocks(diaryContent));
-            }
-        } else {
-            processedDiaryContent = escapeHtml(restoreBlocks(diaryContent));
-        }
+        const processedDiaryContent = renderMarkdownField(diaryContent);
         html += `<div class="diary-content">${processedDiaryContent}</div>`;
         html += `</div>`;
 
@@ -940,6 +811,17 @@ function renderMarkdownToHtmlUncached(text, options = {}) {
     const markedInstance = mainRendererReferences.markedInstance;
     if (!markedInstance) return escapeHtml(text);
 
+    const quote = !options.batchDomain && !options.skipTopicRiver && (options.messageRole || 'assistant') === 'assistant'
+        ? extractTopicRiverQuote(text) : null;
+    if (quote) {
+        const document = mainRendererReferences.document || mainRendererReferences.chatMessagesDiv?.ownerDocument;
+        const html = renderMarkdownToHtmlUncached(quote.source, { ...options, skipTopicRiver: true });
+        const card = renderTopicRiverQuote(quote.rows);
+        return document
+            ? composeToolBatchHtml([html, card], part => part, document)
+            : `${html}\n${card}`;
+    }
+
     if (!options.batchDomain && collectToolBatchRanges(text).length) {
         let ordinal = 0;
         return composeToolBatchHtml(splitToolBatchDomains(text), domain => {
@@ -1034,6 +916,7 @@ function renderToolResultBlock(fullMatch, ordinal = -1, deferred = true) {
     const rich = details.some(({ key, value }) =>
         /^(?:可访问URL|返回内容|url|image)$/.test(key) && /^https?:\/\/[^\s]+$/i.test(value) && /\.(jpeg|jpg|png|gif|webp)([?&#]|$)/i.test(value)
         || markdownFieldKeys.has(key) && /!\[[^\]]*\]\([^)\n]+\)/.test(value));
+    deferred = deferred && Boolean(registerLazyTool);
     const lazyId = deferred ? registerLazyTool({ type: 'result', raw: fullMatch, ordinal, meta: { preview, rich } }) : null;
     let html = `<div class="vcp-tool-result-bubble collapsible${isHidden ? ' vcp-tool-result-bubble--hidden' : ''}" data-vcp-block-type="tool-result" data-vcp-preserve-children="true"${lazyId ? ` data-vcp-lazy-tool-id="${lazyId}"` : ''} data-vcp-tool-result-index="${Number.isInteger(ordinal) ? ordinal : -1}" data-vcp-tool-result-hash="${toolResultHash}">`;
     html += `<div class="vcp-tool-result-header">`;
@@ -1066,7 +949,7 @@ function renderToolResultBlock(fullMatch, ordinal = -1, deferred = true) {
             // 支持表格、代码围栏、列表等完整 Markdown 语法，不再需要 escapeHtml + <pre> 的妥协方案
 
             // 🟢 性能优化：大内容二级截断
-            const isLargeContent = value.length > TOOL_RESULT_TRUNCATE_THRESHOLD;
+            const isLargeContent = toolResultFullContentMap && value.length > TOOL_RESULT_TRUNCATE_THRESHOLD;
             let valueToRender = value;
             let truncationNotice = '';
 

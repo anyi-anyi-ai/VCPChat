@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { normalizePromptSettings } = require('../services/workspacePromptPlaceholders');
 const { replaceFile } = require('./atomicReplace');
+const { normalizeVcpServerUrl } = require('./vcpServerRoutes');
 
 class SettingsValidator {
     static validate(settings, defaultSettings) {
@@ -30,6 +31,8 @@ class SettingsValidator {
                 validated[key] = null;
             }
         }
+
+        validated.vcpServerUrl = normalizeVcpServerUrl(validated.vcpServerUrl);
 
         // 数值范围检查
         if (validated.sidebarWidth < 100 || validated.sidebarWidth > 800) {
@@ -108,6 +111,25 @@ class SettingsValidator {
         if ('speechRecognizerPagePath' in validated) {
             delete validated.speechRecognizerPagePath;
             hasIssues = true;
+        }
+
+        const allowedGpuPreferences = new Set(['auto', 'high-performance', 'low-power']);
+        if (!allowedGpuPreferences.has(validated.gpuPreference)) {
+            validated.gpuPreference = 'auto';
+            hasIssues = true;
+        }
+
+        for (const modelKey of ['musicLyricsTranslateModel', 'desktopWidgetModel']) {
+            if (typeof validated[modelKey] !== 'string') {
+                validated[modelKey] = '';
+                hasIssues = true;
+            } else {
+                const trimmedModel = validated[modelKey].trim();
+                if (trimmedModel !== validated[modelKey]) {
+                    validated[modelKey] = trimmedModel;
+                    hasIssues = true;
+                }
+            }
         }
 
         const allowedStreamAnimationPresets = new Set(['slide-left', 'fade', 'rise', 'scale', 'none', 'custom']);
@@ -242,7 +264,7 @@ class SettingsValidator {
     }
 }
 
-const SESSION_KEYS = Object.freeze(['lastOpenItemId', 'lastOpenItemType', 'lastOpenTopicId']);
+const SESSION_KEYS = Object.freeze(['lastOpenItemId', 'lastOpenItemType', 'lastOpenTopicId', 'lastAttachmentDirectory']);
 
 class SettingsManager extends EventEmitter {
     constructor(settingsPath) {
@@ -266,14 +288,23 @@ class SettingsManager extends EventEmitter {
             userName: '用户',
             vcpServerUrl: '',
             vcpApiKey: '',
+            vcpToolKey: '',
+            vcpToolUrl: '',
             fileKey: '',
             vcpLogUrl: '',
             vcpLogKey: '',
             // Keep the settings-page default aligned with both topic-summary
             // request paths and the model picker placeholder.
+            gpuPreference: 'auto',
             topicSummaryModel: 'gemini-2.5-flash-preview-05-20',
+            mermaidRepairModel: '',
+            enableInputOptimization: true,
+            inputOptimizationModel: '',
+            musicLyricsTranslateModel: '',
+            desktopWidgetModel: '',
             enableContextCompaction: false,
             contextCompactionModel: '',
+            contextCompactionFallbackModel: '',
             contextCompactionPrompt: '',
             contextCompactionSendPrompt: '',
             contextCompactionMainPrompt: '',
@@ -290,6 +321,8 @@ class SettingsManager extends EventEmitter {
             streamAnimationDurationMs: 500,
             streamAnimationCustomCss: '',
             uiMode: 'next',
+            showTopbarWeather: true,
+            showComposerContextPressure: true,
             showHomeVisualBrand: true,
             showHomeVisualTagline: true,
             homeVisualTagline: '语义级打穿 AI、UI/UX、APP 与人类想象力的边界',
@@ -337,6 +370,9 @@ class SettingsManager extends EventEmitter {
             chatDiaryFontCustom: '',
             chatToolFontPreset: 'system',
             chatToolFontCustom: '',
+            terminalFontSize: 13,
+            terminalColorScheme: 'follow',
+            terminalPromptLine: false,
             enableUserChatBubbleUi: true,
             showUserMetaInChatBubbleUi: true,
             enableTurnNavigator: true,
@@ -361,17 +397,15 @@ class SettingsManager extends EventEmitter {
             },
             enableDistributedServer: true,
             ChatDataServiceEnabled: true,
-            ChatDataServiceShadowMode: true,
             ChatDataServiceNotifyEnabled: true,
             ChatDataServiceTantivyEnabled: true,
             MobileSyncUseCentralIndex: true,
-            DeepMemoUseCentralSearch: false,
-            DeepMemoLegacyFallback: true,
             agentMusicControl: false,
             musicInfoInjectionEnabled: true,
             enableDistributedServerLogs: false,
             enableVcpToolInjection: false,
             enableThoughtChainInjection: false,
+            enableDesktopTaskNotification: false,
             ragOverlaySettings: {
                 enabled: true,
                 passThrough: true,
@@ -436,9 +470,28 @@ class SettingsManager extends EventEmitter {
         if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
             throw new TypeError('Settings root must be an object.');
         }
+        if (typeof settings.vcpServerUrl === 'string') {
+            settings.vcpServerUrl = normalizeVcpServerUrl(settings.vcpServerUrl) || settings.vcpServerUrl;
+        }
         if (settings.topicSummaryModel === undefined || settings.topicSummaryModel === null) {
             settings.topicSummaryModel = this.defaultSettings.topicSummaryModel;
         }
+        if (typeof settings.mermaidRepairModel !== 'string') {
+            settings.mermaidRepairModel = this.defaultSettings.mermaidRepairModel;
+        }
+        if (typeof settings.inputOptimizationModel !== 'string') {
+            settings.inputOptimizationModel = this.defaultSettings.inputOptimizationModel;
+        }
+        if (typeof settings.musicLyricsTranslateModel !== 'string') {
+            settings.musicLyricsTranslateModel = this.defaultSettings.musicLyricsTranslateModel;
+        }
+        if (typeof settings.desktopWidgetModel !== 'string') {
+            settings.desktopWidgetModel = this.defaultSettings.desktopWidgetModel;
+        }
+        if (!['auto', 'high-performance', 'low-power'].includes(settings.gpuPreference)) {
+            settings.gpuPreference = this.defaultSettings.gpuPreference;
+        }
+        delete settings.__vcpSettingsRevision;
         return settings;
     }
 
@@ -457,6 +510,26 @@ class SettingsManager extends EventEmitter {
         } catch (err) {
             console.warn('[SettingsManager] Failed to persist session.json:', err.message);
         }
+    }
+
+    // Called under the settings lock. Do not read/rotate durable settings or publish a workspace event.
+    async persistSessionOperations(ops) {
+        if (!Array.isArray(ops) || !ops.length || ops.some(op =>
+            op?.op !== 'set' || !Array.isArray(op.path) || op.path.length !== 1 ||
+            !SESSION_KEYS.includes(op.path[0]) || !(typeof op.value === 'string' || op.value === null))) {
+            throw new TypeError('Invalid session-only operation');
+        }
+        let state;
+        try {
+            state = JSON.parse(await fs.readFile(this.sessionPath, 'utf8'));
+            if (!state || typeof state !== 'object' || Array.isArray(state)) throw new TypeError('Invalid session state');
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            state = {};
+        }
+        for (const op of ops) state[op.path[0]] = op.value;
+        await replaceFile(this.sessionPath, `${JSON.stringify(state, null, 2)}\n`);
+        this.clearCache();
     }
 
     // Any parseable backup is a real earlier config; always better than defaults.
@@ -495,7 +568,12 @@ class SettingsManager extends EventEmitter {
                 return { ...recovered };
             }
             // Read-only callers may display defaults; updates are guarded by readForUpdate().
-            if (error.code === 'ENOENT') return { ...this.defaultSettings };
+            if (error.code === 'ENOENT') {
+                const settings = { ...this.defaultSettings };
+                const session = await this.readSessionState();
+                for (const key of SESSION_KEYS) if (session && Object.hasOwn(session, key)) settings[key] = session[key];
+                return settings;
+            }
             console.error('Error reading settings and no valid backup:', error);
             throw new Error(`Settings file corrupted and no valid backup found: ${error.message}`);
         }
@@ -510,6 +588,7 @@ class SettingsManager extends EventEmitter {
         if (!base) {
             const recovered = await this.readBackup();
             if (recovered) {
+                console.warn(`[SettingsManager] Durable update using backup; main read failed (${mainError?.code || mainError?.name || 'unknown'}).`);
                 base = recovered;
             } else {
                 const missing = mainError?.code === 'ENOENT';
@@ -557,6 +636,7 @@ class SettingsManager extends EventEmitter {
         for (const key of SESSION_KEYS) {
             delete durableSettings[key];
         }
+        delete durableSettings.__vcpSettingsRevision;
 
         // Back up the exact previous bytes, but only if they still parse:
         // a corrupt main file must never replace a valid backup.
@@ -575,7 +655,7 @@ class SettingsManager extends EventEmitter {
         this.internalRevisions.add(internalRevision);
         if (this.internalRevisions.size > 32) this.internalRevisions.delete(this.internalRevisions.values().next().value);
 
-        this.emit('settings-updated', validated);
+        this.emit('settings-updated', validated, internalRevision);
         return true;
     }
 
@@ -598,6 +678,11 @@ class SettingsManager extends EventEmitter {
 
         try {
             lockToken = await this.acquireLock();
+            if (options.sessionOnly === true) {
+                await this.persistSessionOperations(updater?.__vcpSettingsOps);
+                resolve({ success: true, status: 'success', sessionOnly: true });
+                return;
+            }
 
             // CAS must compare against the bytes currently protected by this
             // lock, never a renderer/process cache that may be stale.

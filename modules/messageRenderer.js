@@ -1,3 +1,6 @@
+import { renderHostedAssistantSegments } from './renderer/hostedToolCallRendering.js';
+import { reconcileEditedAssistantSegments } from './chat/hostedToolHistory.js';
+import { collectStrictAnimationIslands } from './renderer/strictAnimationIsland.js';
 import { createOffscreenDomWindow } from './renderer/offscreenDomWindow.js';
 import { createRenderWorkerClient } from './renderer/renderWorkerClient.js';
 import { createRenderTemplateCompiler } from './renderer/renderTemplateCompiler.js';
@@ -15,6 +18,12 @@ import { createVisibilityOptimizer } from './renderer/visibilityOptimizer.js';
 
 import { createMessageSkeleton, formatMessageTimestamp } from './renderer/domBuilder.js';
 import { createEmoticonUrlFixer } from './renderer/emoticonUrlFixer.js';
+import {
+    normalizePeleSource,
+    patchMessageMermaidContent,
+    repairMermaidDiagram,
+} from './renderer/peleRepair.js';
+import { applyMarkdownPolicy, hasOnlyMarkdownPolicyTokenizer, markdownWorkerOptions } from './renderer/markdownPolicy.js';
 import { createContentPipeline, PIPELINE_MODES } from './renderer/contentPipeline.js';
 import { createContentRuntime } from './chat/contentRuntime.js';
 import { createMermaidPlaceholderTransform } from './chat/contentTransforms.js';
@@ -38,7 +47,6 @@ import {
     setToolResultHidden,
 } from './renderer/toolResultRegions.js';
 import { createToolPresentation } from './renderer/toolPresentation.js';
-import { parseJevToolUse } from './renderer/jevToolUse.js';
 import {
     findMalformedToolFields,
     describeToolRequestMarkerProblem
@@ -46,6 +54,7 @@ import {
 
 import { createContentProcessor } from './renderer/contentProcessor.js';
 import { createMessageContextMenu } from './renderer/messageContextMenu.js';
+import { readMessagePreviewText, retainMessagePreviewText } from './renderer/messagePreviewText.js';
 
 
 import { createMiddleClickHandler } from './renderer/middleClickHandler.js';
@@ -74,9 +83,11 @@ const ownedStyleElements = new Set();
 const persistedAvatarColorKeys = new Set();
 const scopedCssCache = new Map();
 const ownedAnimationContents = new Set();
-function processAnimationsInContent(content, optimizer) {
+const activeMermaidRepairControllers = new Set();
+const autoRepairedMermaidKeys = new Set();
+function processAnimationsInContent(content, optimizer, animationOptions = {}) {
     if (rendererDisposed) return;
-    const controller = processOwnedAnimations(content, optimizer);
+    const controller = processOwnedAnimations(content, optimizer, animationOptions);
     if (controller && !ownedAnimationContents.has(content)) {
         ownedAnimationContents.add(content);
         controller.own(() => ownedAnimationContents.delete(content));
@@ -84,8 +95,68 @@ function processAnimationsInContent(content, optimizer) {
     return controller;
 }
 function cleanupAnimationsInContent(content) {
-    ownedAnimationContents.delete(content);
+    // Mount roots may be independent stable islands, not just .md-content.
+    const records = animationIslandsByMessage.get(content?.closest?.('.message-item'));
+    if (records) {
+        for (const [key, record] of records) {
+            if (record.node && (record.node === content || content?.contains?.(record.node))) records.delete(key);
+        }
+    }
+    for (const root of [...ownedAnimationContents]) {
+        if (root === content || content?.contains?.(root)) {
+            ownedAnimationContents.delete(root);
+            cleanupOwnedAnimations(root);
+        }
+    }
     cleanupOwnedAnimations(content);
+}
+
+const animationIslandsByMessage = new WeakMap();
+let animationIslandSequence = 0;
+function prepareAnimationIslands(source, messageItem, { terminal = false } = {}) {
+    if (!messageItem) return source;
+    let records = animationIslandsByMessage.get(messageItem);
+    if (!records) animationIslandsByMessage.set(messageItem, records = new Map());
+    const used = new Set();
+    let output = '';
+    let cursor = 0;
+    for (const range of collectStrictAnimationIslands(source)) {
+        const raw = source.slice(range.start, range.end);
+        let record = terminal && [...records.values()].find(entry =>
+            !used.has(entry.key) && entry.source === raw && entry.node?.isConnected
+            && entry.controller?.isCurrent() && entry.controller.executionStatus === 'ready');
+        if (!record) {
+            // Terminal-only/failed islands continue through the normal script path.
+            if (terminal) continue;
+            const key = `${surfaceId}-island-${++animationIslandSequence}`;
+            record = { key, source: raw, node: null, controller: null };
+            records.set(key, record);
+        }
+        used.add(record.key);
+        output += source.slice(cursor, range.start)
+            + raw.replace(/^<div\b/i, match => `${match} data-vcp-animation-island="${record.key}"`);
+        cursor = range.end;
+    }
+    return output + source.slice(cursor);
+}
+
+function mountStableAnimationIslands(contentDiv) {
+    const item = contentDiv.closest('.message-item');
+    const records = animationIslandsByMessage.get(item);
+    if (!records) return;
+    for (const node of contentDiv.querySelectorAll('[data-vcp-animation-island]')) {
+        const record = records.get(node.dataset.vcpAnimationIsland);
+        if (!record || record.node?.contains(node)) continue;
+        // Scripts written for canonical message rendering query the authored
+        // outer DIV as a descendant of `container`. Keep a real, per-island
+        // container (not the shared stable block) alive through terminal adoption.
+        const host = node.ownerDocument.createElement('div');
+        host.style.display = 'contents';
+        node.replaceWith(host);
+        host.appendChild(node);
+        record.node = host;
+        record.controller = processAnimationsInContent(host, visibilityOptimizer, { strictExecution: true });
+    }
 }
 
 function scopeCssCached(source, scopeId) {
@@ -207,9 +278,17 @@ function releaseLazyTools(root, incomingHtml = '') {
 
 // Cache inert HTML templates + lazy tool descriptors, never DOM / postprocessing /
 // message objects. Runtime registrations are regenerated on every cache hit.
-const RENDER_PIPELINE_VERSION = '2026-11-15-parse-registration-v3';
-const RENDER_HTML_CACHE_MAX_BYTES = 20 * 1024 * 1024;
-const RENDER_HTML_CACHE_MAX_ENTRIES = 500;
+const RENDER_PIPELINE_VERSION = '2026-12-11-inline-dollar-v5';
+const DEFAULT_RENDER_HTML_CACHE_MAX_BYTES = 20 * 1024 * 1024;
+const DEFAULT_RENDER_HTML_CACHE_MAX_ENTRIES = 500;
+const RENDER_HTML_CACHE_MAX_BYTES = Math.max(
+    1024 * 1024,
+    Number(options.renderHtmlCacheMaxBytes) || DEFAULT_RENDER_HTML_CACHE_MAX_BYTES
+);
+const RENDER_HTML_CACHE_MAX_ENTRIES = Math.max(
+    10,
+    Number(options.renderHtmlCacheMaxEntries) || DEFAULT_RENDER_HTML_CACHE_MAX_ENTRIES
+);
 const RENDER_HTML_CACHE_MAX_SINGLE_BYTES = 1024 * 1024;
 const RENDER_HTML_CACHE_MAX_TEXT_LENGTH = 512 * 1024;
 const renderHtmlCache = new Map();
@@ -334,9 +413,281 @@ function generateUniqueId() {
  * and then calls the Mermaid API to render them.
  * @param {HTMLElement} container The container element to search within.
  */
-async function renderMermaidDiagrams(container) {
+async function waitForTerminalPersistence(messageDom, timeoutMs = 4000) {
+    if (!messageDom) return;
+    if (messageDom.dataset?.vcpTerminalPersisting === 'true' && !messageDom.dataset?.vcpPersistenceState) {
+        // Allow mainChatStreamConsumer one brief turn to advance from projectTerminal -> setPersistenceState('saving').
+        await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    if (messageDom.dataset?.vcpPersistenceState !== 'saving') return;
+
+    await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            messageDom.removeEventListener?.('vcp:persistence-settled', finish);
+            resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        messageDom.addEventListener?.('vcp:persistence-settled', finish, { once: true });
+    });
+}
+
+async function persistRepairedMermaidInHistory({ messageId, originalCode, fixedCode, targetContext, messageDom, isAutoRepair = false, manual = false }) {
+    if (!messageId || !originalCode || !fixedCode) return;
+
+    await waitForTerminalPersistence(messageDom);
+    if (rendererDisposed) return;
+
+    if (messageDom?.dataset?.vcpPersistenceState === 'unsaved') {
+        if (manual) {
+            mainRendererReferences?.uiHelper?.showToastNotification?.(
+                '原消息尚未保存至历史记录，本次图表仅临时显示修复结果；请先重试保存原消息',
+                'warning'
+            );
+        }
+        return;
+    }
+
+    if (messageDom?._vcpMessageModel && messageDom._vcpMessageModel.id === messageId) {
+        const modelPatch = patchMessageMermaidContent(messageDom._vcpMessageModel, originalCode, fixedCode);
+        if (modelPatch.updated) {
+            messageDom._vcpMessageModel = modelPatch.message;
+        }
+    }
+
+    const activeItem = mainRendererReferences?.currentSelectedItemRef?.get?.();
+    const activeTopicId = mainRendererReferences?.currentTopicIdRef?.get?.();
+    if (!targetContext || (activeItem?.id === targetContext.itemId && activeTopicId === targetContext.topicId)) {
+        const currentHistory = [...(mainRendererReferences?.currentChatHistoryRef?.get?.() || [])];
+        const idx = currentHistory.findIndex(m => m && m.id === messageId);
+        if (idx > -1) {
+            const memoryPatch = patchMessageMermaidContent(currentHistory[idx], originalCode, fixedCode);
+            if (memoryPatch.updated) {
+                currentHistory[idx] = memoryPatch.message;
+                mainRendererReferences.currentChatHistoryRef.set(currentHistory);
+            }
+        }
+    }
+
+    if (targetContext?.itemId && targetContext?.topicId && mainRendererReferences?.historyMutationAuthority) {
+        const tryMutateDisk = async () => {
+            let foundInLatest = false;
+            await mainRendererReferences.historyMutationAuthority.mutate({
+                itemId: targetContext.itemId,
+                itemType: targetContext.itemType || 'agent',
+                topicId: targetContext.topicId,
+                category: 'mermaid-repair',
+            }, (latest) => {
+                let changed = false;
+                const next = latest.map((msg) => {
+                    if (!msg || msg.id !== messageId) return msg;
+                    foundInLatest = true;
+                    const patch = patchMessageMermaidContent(msg, originalCode, fixedCode);
+                    if (!patch.updated) return msg;
+                    changed = true;
+                    return patch.message;
+                });
+                return changed ? next : latest;
+            });
+            return foundInLatest;
+        };
+
+        try {
+            const found = await tryMutateDisk();
+            // Auxiliary windows (without vcpPersistenceState) may settle persistTerminal right after DOM projection.
+            if (!found && isAutoRepair && !rendererDisposed) {
+                await new Promise((resolve) => setTimeout(resolve, 150));
+                if (!rendererDisposed) {
+                    await tryMutateDisk();
+                }
+            }
+        } catch (error) {
+            console.warn('[MessageRenderer] Failed to persist repaired Mermaid diagram:', error);
+        }
+    }
+}
+
+function renderMermaidErrorCard(el, { originalCode, errorMessage, messageId, renderSessionId, allowAutoRepair }) {
+    const doc = el.ownerDocument || document;
+    el.classList.add('mermaid-error');
+
+    const header = doc.createElement('div');
+    header.className = 'mermaid-error-header';
+
+    const messageSpan = doc.createElement('span');
+    messageSpan.className = 'mermaid-error-text';
+    messageSpan.textContent = `Pele 图表渲染失败: ${errorMessage}`;
+    header.append(messageSpan);
+
+    const getSettings = () => mainRendererReferences?.globalSettingsRef?.get?.() || {};
+    const repairModel = String(getSettings().mermaidRepairModel || '').trim();
+    const cardMessageDom = el.closest?.('.message-item');
+    const cardMessageId = messageId || cardMessageDom?.dataset?.messageId || '';
+    const isMessageStreaming = Boolean(
+        cardMessageDom?.classList?.contains('streaming')
+        || cardMessageDom?.classList?.contains('thinking')
+        || (cardMessageId && streamManager?.isMessageActive?.(cardMessageId))
+    );
+    let repairBtn = null;
+    let statusLine = null;
+
+    const setStatusText = (text) => {
+        if (!text) {
+            statusLine?.remove();
+            statusLine = null;
+            return;
+        }
+        if (!statusLine) {
+            statusLine = doc.createElement('div');
+            statusLine.className = 'mermaid-repair-status';
+            header.after(statusLine);
+        }
+        statusLine.textContent = text;
+    };
+
+    const runRepair = async ({ manual = false } = {}) => {
+        const messageDom = el.closest?.('.message-item');
+        const resolvedMessageId = messageId || messageDom?.dataset?.messageId || null;
+        if (messageDom?.classList?.contains('streaming')
+            || messageDom?.classList?.contains('thinking')
+            || (resolvedMessageId && streamManager?.isMessageActive?.(resolvedMessageId))) {
+            if (manual) {
+                mainRendererReferences?.uiHelper?.showToastNotification?.('消息仍在生成中，请待完成后再修复图表', 'info');
+            }
+            return;
+        }
+
+        const liveSettings = getSettings();
+        const activeModel = String(liveSettings.mermaidRepairModel || '').trim();
+        if (!activeModel) {
+            if (manual) {
+                repairBtn?.remove();
+                repairBtn = null;
+                const msg = '未选择图表修复模型，请先在全局设置 -> 高级功能中选择模型。';
+                setStatusText(msg);
+                mainRendererReferences?.uiHelper?.showToastNotification?.('请先在全局设置中选择图表修复模型', 'warning');
+            }
+            return;
+        }
+        if (el._vcpMermaidRepairRunning) return;
+
+        el._vcpMermaidRepairRunning = true;
+        if (repairBtn) {
+            repairBtn.disabled = true;
+            repairBtn.textContent = 'AI 修复中...';
+        }
+        setStatusText(manual ? `正在使用 ${activeModel} 修复图表语法...` : `检测到图表语法异常，正使用 ${activeModel} 自动修复...`);
+
+        const controller = new AbortController();
+        el._vcpMermaidRepairAbort = controller;
+        activeMermaidRepairControllers.add(controller);
+
+        const selectedItem = mainRendererReferences?.currentSelectedItemRef?.get?.();
+        const topicId = mainRendererReferences?.currentTopicIdRef?.get?.();
+        const targetContext = selectedItem?.id && topicId
+            ? { itemId: selectedItem.id, itemType: selectedItem.type, topicId }
+            : null;
+
+        try {
+            const result = await repairMermaidDiagram({
+                code: originalCode,
+                errorMessage,
+                settings: liveSettings,
+                signal: controller.signal,
+            });
+
+            if (controller.signal.aborted || rendererDisposed) return;
+            if (renderSessionId !== null && renderSessionId !== undefined && !isRenderSessionActive(renderSessionId)) {
+                return;
+            }
+
+            if (result.ok) {
+                if (el.isConnected) {
+                    el.classList.remove('mermaid-error');
+                    el.dataset.mermaidSource = result.code;
+                    el.innerHTML = result.svg;
+                    enhanceMermaidDiagram(el);
+                }
+                if (resolvedMessageId) {
+                    await persistRepairedMermaidInHistory({
+                        messageId: resolvedMessageId,
+                        originalCode,
+                        fixedCode: result.code,
+                        targetContext,
+                        messageDom,
+                        isAutoRepair: !manual,
+                        manual,
+                    });
+                }
+                return;
+            }
+
+            if (result.reason !== 'aborted') {
+                const failText = `AI 自动修复未通过：${result.error || '请点击重试'}`;
+                setStatusText(failText);
+                if (manual) {
+                    mainRendererReferences?.uiHelper?.showToastNotification?.(failText, 'warning');
+                }
+            }
+        } catch (unexpectedError) {
+            console.error('[MessageRenderer] Unexpected Mermaid AI repair failure:', unexpectedError);
+            const failText = `AI 修复失败：${unexpectedError?.message || '未知错误'}`;
+            setStatusText(failText);
+            if (manual) {
+                mainRendererReferences?.uiHelper?.showToastNotification?.(failText, 'warning');
+            }
+        } finally {
+            el._vcpMermaidRepairRunning = false;
+            if (el._vcpMermaidRepairAbort === controller) {
+                el._vcpMermaidRepairAbort = null;
+            }
+            activeMermaidRepairControllers.delete(controller);
+            if (repairBtn && el.classList.contains('mermaid-error')) {
+                repairBtn.disabled = false;
+                repairBtn.textContent = 'AI 修复';
+            }
+        }
+    };
+
+    if (repairModel && !isMessageStreaming) {
+        repairBtn = doc.createElement('button');
+        repairBtn.type = 'button';
+        repairBtn.className = 'mermaid-repair-btn';
+        repairBtn.textContent = 'AI 修复';
+        repairBtn.title = `使用小模型 (${repairModel}) 修复图表语法`;
+        repairBtn.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void runRepair({ manual: true });
+        });
+        header.append(repairBtn);
+    }
+
+    const pre = doc.createElement('pre');
+    pre.textContent = originalCode;
+    el.replaceChildren(header, pre);
+
+    if (allowAutoRepair && repairModel && !isMessageStreaming) {
+        const dedupeKey = cardMessageId ? `${cardMessageId}::${hashStringFNV1a(originalCode)}` : '';
+        if (!dedupeKey || !autoRepairedMermaidKeys.has(dedupeKey)) {
+            if (dedupeKey) autoRepairedMermaidKeys.add(dedupeKey);
+            void runRepair({ manual: false });
+        }
+    }
+}
+
+async function renderMermaidDiagrams(container, diagramOptions = {}) {
     const placeholders = Array.from(container.querySelectorAll('.mermaid-placeholder'));
     if (placeholders.length === 0) return;
+
+    const {
+        messageId = null,
+        renderSessionId = null,
+        allowAutoMermaidRepair = false,
+    } = diagramOptions;
 
     // Prepare elements for rendering
     placeholders.forEach(placeholder => {
@@ -376,9 +727,26 @@ async function renderMermaidDiagrams(container) {
             el.innerHTML = svg;
             enhanceMermaidDiagram(el);
         } catch (error) {
+            const normalizedCode = normalizePeleSource(originalCode);
+            if (normalizedCode !== originalCode && typeof window.pele?.render === 'function' && normalizedCode.length <= 100000) {
+                try {
+                    const { svg } = window.pele.render(normalizedCode);
+                    el.dataset.mermaidSource = normalizedCode;
+                    el.innerHTML = svg;
+                    enhanceMermaidDiagram(el);
+                    continue;
+                } catch {
+                    // Fall through to error card & opt-in AI repair using original source.
+                }
+            }
             console.error("Error rendering diagram with Pele:", error);
-            el.classList.add('mermaid-error');
-            el.innerHTML = `<div class="mermaid-error">Pele 图表渲染失败: ${error.message}</div><pre>${escapeHtml(originalCode)}</pre>`;
+            renderMermaidErrorCard(el, {
+                originalCode,
+                errorMessage: error.message || String(error),
+                messageId,
+                renderSessionId,
+                allowAutoRepair: allowAutoMermaidRepair === true,
+            });
         }
     }
 }
@@ -416,7 +784,9 @@ function enhanceMermaidDiagram(mermaidElement) {
 
     const viewport = ownerDocument.createElement('div');
     viewport.className = 'mermaid-viewer-viewport';
-    viewport.title = '滚轮缩放，按住鼠标左键拖拽平移，双击重置';
+    // 滚轮默认留给聊天滚动；点中图表（取得焦点）后滚轮才用来缩放。
+    viewport.tabIndex = 0;
+    viewport.title = '点击图表后滚轮缩放，按住鼠标左键拖拽平移，双击重置，Esc 或点别处退出';
 
     const canvas = ownerDocument.createElement('div');
     canvas.className = 'mermaid-viewer-canvas';
@@ -498,7 +868,17 @@ function enhanceMermaidDiagram(mermaidElement) {
         else if (action === 'fit') fitToViewport();
     });
 
+    // 点到图表外面或按 Esc 就交还滚轮。
+    listen(ownerDocument, 'pointerdown', (event) => {
+        if (ownerDocument.activeElement === viewport && !viewport.contains(event.target)) viewport.blur();
+    }, { capture: true });
+    listen(viewport, 'keydown', (event) => {
+        if (event.key === 'Escape') viewport.blur();
+    });
+
     listen(viewport, 'wheel', (event) => {
+        // 未点中时不拦截：翻聊天记录经过图表不会被当成缩放。
+        if (ownerDocument.activeElement !== viewport || event.deltaY === 0) return;
         event.preventDefault();
         event.stopPropagation();
 
@@ -511,6 +891,8 @@ function enhanceMermaidDiagram(mermaidElement) {
     listen(viewport, 'pointerdown', (event) => {
         if (event.button !== 0) return;
 
+        // 下面的 preventDefault 会挡掉默认的点击聚焦，这里显式聚焦。
+        viewport.focus({ preventScroll: true });
         const state = getState();
         dragState = {
             pointerId: event.pointerId,
@@ -555,6 +937,12 @@ function enhanceMermaidDiagram(mermaidElement) {
 }
 
 function cleanupMermaidViewers(contentDiv) {
+    contentDiv?.querySelectorAll?.('.pele-diagram, .mermaid-error').forEach(el => {
+        if (el._vcpMermaidRepairAbort) {
+            try { el._vcpMermaidRepairAbort.abort(); } catch { /* abort cleanup */ }
+            delete el._vcpMermaidRepairAbort;
+        }
+    });
     contentDiv?.querySelectorAll?.('.mermaid-viewer').forEach(wrapper => {
         wrapper._vcpDisposers?.splice(0).forEach(dispose => {
             try { dispose(); } catch { /* listener already removed */ }
@@ -841,7 +1229,7 @@ function removeOwnedMessageScopeStyle(scopeId) {
 
 function processAssistantScopedHtmlContent(content, scopeId, messageItem = null, options = {}) {
     // This path also receives authoritative visible stream source before CSS extraction.
-    if (options.injectStyles !== false && messageItem) {
+    if (options.observeProjectForge !== false && options.injectStyles !== false && messageItem) {
         const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences?.chatMessagesDiv;
         projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content });
     }
@@ -1092,6 +1480,183 @@ function setRenderHtmlCache(key, template) {
 function clearRenderHtmlCache() {
     renderHtmlCache.clear();
     renderHtmlCacheBytes = 0;
+    knownMessageHeights.clear();
+    cachedShellWidth = 0;
+    cachedOverflowShellWidth = 0;
+    cachedScrollbarWidth = 0;
+    cachedVerticalChrome = null;
+}
+
+const KNOWN_MESSAGE_HEIGHT_MAX_ENTRIES = 2500;
+const knownMessageHeights = new Map();
+let cachedShellWidth = 0;
+let cachedOverflowShellWidth = 0;
+let cachedScrollbarWidth = 0;
+let cachedVerticalChrome = null;
+
+function refreshCachedScrollbarMetrics(renderRoot = null) {
+    const root = renderRoot || mainRendererReferences?.chatMessagesDiv;
+    if (!root) return 0;
+    const scrollContainer = root.closest?.('.chat-messages-container') || root;
+    const rootWidth = root.clientWidth || 0;
+    if (rootWidth > 0 && scrollContainer.scrollHeight > scrollContainer.clientHeight) {
+        const sb = Math.max(0, (scrollContainer.offsetWidth || 0) - (scrollContainer.clientWidth || 0));
+        if (sb >= 0 && sb <= 32) cachedScrollbarWidth = sb;
+        cachedOverflowShellWidth = rootWidth;
+        cachedShellWidth = rootWidth;
+    }
+    return rootWidth;
+}
+
+function resolveExpectedOverflowShellWidth(renderRoot = null, messageCount = 0) {
+    const root = renderRoot || mainRendererReferences?.chatMessagesDiv;
+    const liveWidth = root?.clientWidth || cachedShellWidth || 0;
+    if (!(liveWidth > 0)) return cachedOverflowShellWidth || 0;
+    const scrollContainer = root?.closest?.('.chat-messages-container') || root;
+    if (scrollContainer && scrollContainer.scrollHeight > scrollContainer.clientHeight) {
+        return liveWidth;
+    }
+    if (messageCount > 5 && cachedScrollbarWidth > 0) {
+        const predicted = Math.max(1, liveWidth - cachedScrollbarWidth);
+        if (cachedOverflowShellWidth > 0 && Math.abs(cachedOverflowShellWidth - predicted) <= 2) {
+            return cachedOverflowShellWidth;
+        }
+        return predicted;
+    }
+    return liveWidth;
+}
+
+function matchesShellWidth(knownWidth, targetWidth, altWidth = 0) {
+    if (!(knownWidth > 0)) return false;
+    if (targetWidth > 0 && Math.abs(knownWidth - targetWidth) <= 2) return true;
+    if (altWidth > 0 && Math.abs(knownWidth - altWidth) <= 2) return true;
+    return false;
+}
+
+function readVerticalChromeOnce(item) {
+    if (cachedVerticalChrome !== null) return cachedVerticalChrome;
+    const view = item?.ownerDocument?.defaultView;
+    if (!view?.getComputedStyle) return 0;
+    const cs = view.getComputedStyle(item);
+    const total = (Number.parseFloat(cs.paddingTop) || 0)
+        + (Number.parseFloat(cs.paddingBottom) || 0)
+        + (Number.parseFloat(cs.borderTopWidth) || 0)
+        + (Number.parseFloat(cs.borderBottomWidth) || 0);
+    cachedVerticalChrome = Number.isFinite(total) && total >= 0 ? total : 0;
+    return cachedVerticalChrome;
+}
+
+function computeMessageSourceSignature(message) {
+    if (!message || typeof message !== 'object') return '';
+    const contentSig = typeof message.content === 'string'
+        ? `s:${buildRenderSourceFingerprint(message.content)}`
+        : `o:${typeof message.content?.text === 'string' ? buildRenderSourceFingerprint(message.content.text) : '0'}`;
+    let segSig = 'g:0';
+    if (Array.isArray(message.assistantSegments)) {
+        const parts = [String(message.assistantSegments.length)];
+        for (let i = 0; i < message.assistantSegments.length; i++) {
+            const seg = message.assistantSegments[i];
+            if (typeof seg?.content === 'string') {
+                parts.push(`c:${buildRenderSourceFingerprint(seg.content)}`);
+            } else if (Array.isArray(seg?.tool_calls)) {
+                const tcSig = seg.tool_calls.map(tc => {
+                    const name = tc?.function?.name || tc?.name || '';
+                    const args = typeof tc?.function?.arguments === 'string'
+                        ? tc.function.arguments
+                        : JSON.stringify(tc?.function?.arguments ?? tc?.arguments ?? '');
+                    return `${tc?.id || ''}:${name}:${buildRenderSourceFingerprint(args)}`;
+                }).join(',');
+                parts.push(`t:${seg.tool_calls.length}:${tcSig}`);
+            } else {
+                parts.push(`k:${seg?.type || ''}`);
+            }
+        }
+        segSig = `g:${parts.join(';')}`;
+    }
+    let attSig = 'a:0';
+    if (Array.isArray(message.attachments) && message.attachments.length > 0) {
+        const parts = message.attachments.map(att => {
+            const fp = `${att?.id || ''}|${att?._clientEditUid || ''}|${att?.name || ''}|${att?.type || ''}|${att?.src || ''}|${att?.internalPath || ''}|${att?.size || ''}|${att?.hiddenInContext === true ? 1 : 0}|${att?.excludedFromContext === true ? 1 : 0}|${att?.isLiveReference === true ? 1 : 0}|${att?.updatedAt || ''}`;
+            return buildRenderSourceFingerprint(fp);
+        });
+        attSig = `a:${message.attachments.length}:${parts.join(';')}`;
+    }
+    return `${message.role || ''}|${message.isThinking ? 1 : 0}|${message.excludedFromContext === true ? 1 : 0}|${contentSig}|${segSig}|${attSig}`;
+}
+
+function recordKnownMessageHeight(item, explicitDims = null) {
+    const id = item?.dataset?.messageId;
+    const renderRoot = mainRendererReferences?.chatMessagesDiv;
+    const rootWidth = Number.isFinite(explicitDims?.shellWidth) && explicitDims.shellWidth > 0
+        ? explicitDims.shellWidth
+        : (renderRoot?.clientWidth || cachedShellWidth || (Number.isFinite(explicitDims?.rootWidth) ? explicitDims.rootWidth : 0));
+    const containerWidth = Number.isFinite(explicitDims?.rootWidth) && explicitDims.rootWidth > 0
+        ? explicitDims.rootWidth
+        : (renderRoot?.closest?.('.chat-messages-container')?.clientWidth || rootWidth);
+    if (!id || !(rootWidth > 0)) return;
+    const explicitHeight = typeof explicitDims === 'number' ? explicitDims : explicitDims?.shellHeight;
+    const explicitContent = typeof explicitDims === 'object' && explicitDims ? explicitDims.contentHeight : null;
+    const height = Number.isFinite(explicitHeight) && explicitHeight > 0
+        ? explicitHeight
+        : Number.parseFloat(item.dataset?.vcpMeasuredHeight);
+    if (!Number.isFinite(height) || !(height > 0)) return;
+    const reliable = (Number.isFinite(explicitHeight) && explicitHeight > 0)
+        || item.dataset?.vcpDomEvicted === 'true'
+        || height > 120
+        || visibilityOptimizer.isMessageInHotZone?.(item) === true;
+    if (!reliable) return;
+    const prev = knownMessageHeights.get(id);
+    const sameWidthPrev = prev && Math.abs(prev.width - rootWidth) <= 2 ? prev : null;
+    const contentHeight = Number.isFinite(explicitContent) && explicitContent > 0
+        ? explicitContent
+        : (sameWidthPrev?.contentHeight ?? null);
+    const chrome = readVerticalChromeOnce(item);
+    const intrinsicHeight = Math.max(1, height - chrome);
+    const evictable = explicitDims?.evictable === true ? true : Boolean(sameWidthPrev?.evictable);
+    const previewText = typeof explicitDims?.previewText === 'string'
+        ? explicitDims.previewText
+        : (sameWidthPrev?.previewText ?? null);
+    const signature = typeof explicitDims?.signature === 'string'
+        ? explicitDims.signature
+        : (sameWidthPrev?.signature ?? null);
+    if (knownMessageHeights.has(id)) knownMessageHeights.delete(id);
+    knownMessageHeights.set(id, {
+        shellHeight: height,
+        contentHeight,
+        intrinsicHeight,
+        width: rootWidth,
+        containerWidth,
+        evictable,
+        previewText,
+        signature,
+    });
+    while (knownMessageHeights.size > KNOWN_MESSAGE_HEIGHT_MAX_ENTRIES) {
+        const oldest = knownMessageHeights.keys().next().value;
+        if (oldest === undefined) break;
+        knownMessageHeights.delete(oldest);
+    }
+}
+
+function applyKnownMessageHeight(messageItem, message, renderRoot, expectedWidthHint = 0) {
+    const messageId = message?.id;
+    if (!messageItem || !messageId) return;
+    const known = knownMessageHeights.get(messageId);
+    if (!known) return;
+    const liveWidth = renderRoot?.clientWidth || cachedShellWidth || 0;
+    const expectedWidth = expectedWidthHint > 0
+        ? expectedWidthHint
+        : resolveExpectedOverflowShellWidth(renderRoot, mainRendererReferences?.currentChatHistoryRef?.get?.()?.length || 0);
+    if (!matchesShellWidth(known.width, expectedWidth, liveWidth)) return;
+    knownMessageHeights.delete(messageId);
+    knownMessageHeights.set(messageId, known);
+    const intrinsic = known.intrinsicHeight > 0 ? known.intrinsicHeight : known.shellHeight;
+    messageItem.style.containIntrinsicSize = `auto ${intrinsic}px`;
+    messageItem.dataset.vcpMeasuredHeight = String(known.shellHeight);
+    if (known.contentHeight > 0 && known.signature && known.signature === computeMessageSourceSignature(message)) {
+        messageItem.dataset.vcpKnownShellHeight = String(known.shellHeight);
+        messageItem.dataset.vcpKnownContentHeight = String(known.contentHeight);
+        messageItem.dataset.vcpKnownWidth = String(known.containerWidth || known.width);
+    }
 }
 
 const renderMarkdownToHtmlUncached = (...args) => templateCompiler.renderMarkdownToHtmlUncached(...args);
@@ -1289,7 +1854,7 @@ function findUnclosedStreamThoughtChain(text) {
     };
 }
 
-function parseStreamTailMarkdown(text) {
+function parseStreamTailMarkdown(text, options = {}) {
     if (collectToolBatchRanges(text).length) {
         return composeToolBatchHtml(splitToolBatchDomains(text), domain =>
             domain.type === 'text'
@@ -1369,7 +1934,11 @@ function parseStreamTailMarkdown(text) {
     const languageClass = unclosedFence.language
         ? ` language-${escapeHtml(unclosedFence.language)}`
         : '';
-    const codeLines = restoreToolResultSource(unclosedFence.code).replace(/\r\n?/g, '\n').split('\n');
+    const codeSource = restoreToolResultSource(unclosedFence.code).replace(/\r\n?/g, '\n');
+    // Only offer an already parsed, wholly literal tail. Protocol sealing,
+    // prefix Markdown and complete fences always use their canonical path.
+    if (!unclosedFence.prefix && options.patchOpenCode?.(codeSource, unclosedFence.language)) return null;
+    const codeLines = codeSource.split('\n');
     const completedLineCount = Math.max(0, codeLines.length - 1);
     const lineHtml = codeLines.map((lineText, lineIndex) => {
         const escapedLine = lineText ? escapeHtml(lineText) : '&#8203;';
@@ -1434,6 +2003,59 @@ const TOOL_RESULT_SHOW_ICON = `<svg viewBox="0 0 24 24" width="14" height="14" f
 const TOOL_RESULT_DELETE_ICON = TOOL_RESULT_HIDE_ICON; // 兼容旧引用
 
 /**
+ * 原地无损同步单个工具结果气泡的显隐 DOM 状态与原文哈希，
+ * 避免因调用 updateMessageContent 重绘整条消息而导致高度瞬时塌缩与视口上抬回弹。
+ */
+function syncToolResultBubbleVisibilityDom(bubble, button, updatedRawBlock, targetHidden) {
+    if (!bubble || !bubble.isConnected) return false;
+
+    const nextHash = hashStringFNV1a(updatedRawBlock);
+    bubble.dataset.vcpToolResultHash = nextHash;
+    bubble.classList.toggle('vcp-tool-result-bubble--hidden', targetHidden);
+
+    const lazyId = bubble.dataset.vcpLazyToolId;
+    if (lazyId && lazyToolContents.has(lazyId)) {
+        const entry = lazyToolContents.get(lazyId);
+        if (entry) entry.raw = updatedRawBlock;
+    }
+
+    const toggleBtn = button || bubble.querySelector('.vcp-tool-result-delete-btn, .vcp-tool-result-toggle-btn');
+    if (toggleBtn) {
+        const btnTitle = targetHidden
+            ? '当前已从上下文中隐藏（点击恢复注入）'
+            : '当前已注入上下文（点击在上下文中隐藏）';
+        toggleBtn.classList.toggle('is-hidden', targetHidden);
+        toggleBtn.dataset.vcpHidden = targetHidden ? 'true' : 'false';
+        toggleBtn.title = btnTitle;
+        toggleBtn.setAttribute('aria-label', btnTitle);
+        toggleBtn.innerHTML = targetHidden ? TOOL_RESULT_HIDE_ICON : TOOL_RESULT_SHOW_ICON;
+    }
+
+    const header = bubble.querySelector(':scope > .vcp-tool-result-header');
+    if (header && !bubble.classList.contains('vcp-tool-presented')) {
+        let badge = header.querySelector(':scope > .vcp-tool-result-hidden-badge');
+        if (targetHidden && !badge) {
+            badge = header.ownerDocument.createElement('span');
+            badge.className = 'vcp-tool-result-hidden-badge';
+            badge.title = '当前工具结果已排除，后续对话不会注入到AI上下文中';
+            badge.textContent = '已隐藏';
+            const toggleIcon = header.querySelector(':scope > .vcp-result-toggle-icon');
+            if (toggleIcon) {
+                header.insertBefore(badge, toggleIcon);
+            } else if (toggleBtn && toggleBtn.parentElement === header) {
+                header.insertBefore(badge, toggleBtn);
+            } else {
+                header.appendChild(badge);
+            }
+        } else if (!targetHidden && badge) {
+            badge.remove();
+        }
+    }
+
+    return true;
+}
+
+/**
  * 切换工具结果的显隐状态（从上下文中隐藏或恢复）。
  */
 function handleToolResultDeleteClick(button) {
@@ -1449,7 +2071,9 @@ function handleToolResultDeleteClick(button) {
         messageItem,
         Number.isInteger(ordinal) ? ordinal : -1,
         bubble.dataset.vcpToolResultHash || '',
-        targetHidden
+        targetHidden,
+        bubble,
+        button
     );
 }
 
@@ -1458,7 +2082,7 @@ function handleToolResultDeleteClick(button) {
  * 隐藏后其效果与原先垃圾桶删除一致（在发给 AI 的上下文中完全剔除，节省 Token 且不干扰对话），
  * 且具备完全无损性，用户随时可以再次点击恢复注入。
  */
-function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetHidden) {
+function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetHidden, bubbleElement = null, buttonElement = null) {
     const notify = (text, type = 'info') => mainRendererReferences.uiHelper?.showToastNotification?.(text, type);
     const messageId = messageItem?.dataset?.messageId;
     if (!messageId) return false;
@@ -1512,6 +2136,7 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
         return false;
     }
 
+    const originalContentSnapshot = JSON.stringify(message.content);
     const updatedRawBlock = setToolResultHidden(target.raw, targetHidden);
     const newText = content.slice(0, target.start) + updatedRawBlock + content.slice(target.end);
 
@@ -1519,6 +2144,7 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
         ...message,
         content: isTextObject ? { ...message.content, text: newText } : newText
     };
+    const updatedContentSnapshot = JSON.stringify(updatedMessage.content);
     history[messageIndex] = updatedMessage;
     mainRendererReferences.currentChatHistoryRef.set(history);
     messageItem._vcpMessageModel = updatedMessage;
@@ -1534,7 +2160,8 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
         }, latest => {
             const index = latest.findIndex(item => item.id === messageId);
             if (index < 0) throw new Error('消息已删除，请刷新');
-            if (JSON.stringify(latest[index].content) !== JSON.stringify(message.content)) {
+            const latestSnapshot = JSON.stringify(latest[index].content);
+            if (latestSnapshot !== originalContentSnapshot && latestSnapshot !== updatedContentSnapshot) {
                 throw new Error('消息内容已变化，请刷新后重试');
             }
             latest[index] = { ...latest[index], content: updatedMessage.content };
@@ -1544,8 +2171,12 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
             notify('工具结果状态已更新，但保存历史失败', 'error');
         });
     }
-
-    updateMessageContent(messageId, updatedMessage.content);
+    const resolvedBubble = (bubbleElement && messageItem.contains(bubbleElement))
+        ? bubbleElement
+        : messageItem.querySelector(`.vcp-tool-result-bubble[data-vcp-tool-result-index="${target.ordinal}"]`);
+    if (!syncToolResultBubbleVisibilityDom(resolvedBubble, buttonElement, updatedRawBlock, targetHidden)) {
+        updateMessageContent(messageId, updatedMessage.content);
+    }
     if (targetHidden) {
         notify('已在上下文中隐藏此工具结果（不会注入给后续AI）', 'success');
     } else {
@@ -1635,26 +2266,98 @@ function observeRenderedMessage(item) {
     visibilityOptimizer.observeMessage(item);
     offscreenWindow?.observe(item);
 }
-function canEvictMessage(item) {
+const historyIndexByArray = new WeakMap();
+
+function findMessageInHistory(history, id) {
+    if (!Array.isArray(history) || !id) return undefined;
+    let map = historyIndexByArray.get(history);
+    if (!map || map.size !== history.length) {
+        map = new Map();
+        for (const msg of history) {
+            if (msg?.id) map.set(msg.id, msg);
+        }
+        historyIndexByArray.set(history, map);
+    }
+    return map.get(id);
+}
+
+function canEvictMessage(item, evictContext = null) {
     const id = item.dataset.messageId;
-    const content = item.querySelector('.md-content');
-    const model = mainRendererReferences.currentChatHistoryRef.get().find(message => message.id === id);
-    if (!model || model.isThinking || streamManager.isMessageActive?.(id)
-        || item.matches('.streaming, .thinking, .editing')
-        || !content || content.dataset.vcpOffscreenReady !== 'true'
-        || item.dataset.vcpHeavyActivating === 'true'
-        || item.querySelector('textarea, input, select, [contenteditable]:not([contenteditable="false"]), iframe, canvas, video, audio, script, details[open], .preview-mode, .vcp-thought-chain-bubble.expanded, .mermaid-viewer[data-scale]:not([data-scale="1"])')
-        || /<\s*(?:script|canvas|iframe|video|audio)\b/i.test(typeof model.content === 'string' ? model.content : model.content?.text || '')
-        || item.contains(item.ownerDocument.activeElement)) return false;
-    const source = typeof model.content === 'string' ? model.content : model.content?.text || '';
-    if (/\son[a-z]+\s*=/i.test(source)) return false;
-    if ([content, ...content.querySelectorAll('pre, .mermaid-viewer-viewport')].some(node => node.scrollTop || node.scrollLeft)) return false;
+    if (item.classList.contains('streaming')
+        || item.classList.contains('thinking')
+        || item.classList.contains('editing')
+        || item.dataset.vcpHeavyActivating === 'true') return false;
+    if (item.hasAttribute('contenteditable') && item.getAttribute('contenteditable') !== 'false') return false;
+    const history = mainRendererReferences.currentChatHistoryRef.get();
+    const model = findMessageInHistory(history, id);
+    if (!model || model.isThinking || streamManager.isMessageActive?.(id)) return false;
+    const content = item.getElementsByClassName('md-content')[0];
+    if (!content || content.dataset.vcpOffscreenReady !== 'true') return false;
+    if (content.hasAttribute('contenteditable') && content.getAttribute('contenteditable') !== 'false') return false;
+    const activeEl = evictContext && 'activeElement' in evictContext
+        ? evictContext.activeElement
+        : (item.ownerDocument.activeElement !== item.ownerDocument.body ? item.ownerDocument.activeElement : null);
+    if (activeEl && item.contains(activeEl)) return false;
+    if (content.getElementsByTagName('textarea').length > 0
+        || content.getElementsByTagName('input').length > 0
+        || content.getElementsByTagName('select').length > 0
+        || content.getElementsByTagName('iframe').length > 0
+        || content.getElementsByTagName('canvas').length > 0
+        || content.getElementsByTagName('video').length > 0
+        || content.getElementsByTagName('audio').length > 0
+        || content.getElementsByTagName('script').length > 0
+        || content.getElementsByClassName('preview-mode').length > 0) return false;
+
+    const details = content.getElementsByTagName('details');
+    for (let i = 0; i < details.length; i++) {
+        if (details[i].open) return false;
+    }
+    const thoughts = content.getElementsByClassName('vcp-thought-chain-bubble');
+    for (let i = 0; i < thoughts.length; i++) {
+        if (thoughts[i].classList.contains('expanded')) return false;
+    }
+    const mermaids = content.getElementsByClassName('mermaid-viewer');
+    for (let i = 0; i < mermaids.length; i++) {
+        const scale = mermaids[i].dataset?.scale;
+        if (scale && scale !== '1') return false;
+    }
+
+    if (content.dataset.vcpUnsafeSource === undefined) {
+        const source = typeof model.content === 'string' ? model.content : model.content?.text || '';
+        const unsafe = /<\s*(?:script|canvas|iframe|video|audio)\b/i.test(source) || /\son[a-z]+\s*=/i.test(source);
+        content.dataset.vcpUnsafeSource = unsafe ? '1' : '0';
+        content.dataset.vcpMaybeEditable = /contenteditable/i.test(source) ? '1' : '0';
+    }
+    if (content.dataset.vcpUnsafeSource === '1') return false;
+    if (content.dataset.vcpMaybeEditable === '1'
+        && item.querySelector('[contenteditable]:not([contenteditable="false"])')) return false;
+
+    if (item.dataset.vcpHasInnerScroll === '1') {
+        if (content.scrollTop || content.scrollLeft) return false;
+        const pres = content.getElementsByTagName('pre');
+        for (let i = 0; i < pres.length; i++) {
+            if (pres[i].scrollTop || pres[i].scrollLeft) return false;
+        }
+        const viewports = content.getElementsByClassName('mermaid-viewer-viewport');
+        for (let i = 0; i < viewports.length; i++) {
+            if (viewports[i].scrollTop || viewports[i].scrollLeft) return false;
+        }
+    }
     // Legacy disclosures have no persisted presentation keys. Preserve their state.
-    if (content.dataset.vcpToolPresentation === 'legacy' && content.querySelector('.expanded')) return false;
-    const selection = item.ownerDocument.defaultView.getSelection?.();
-    if (selection && !selection.isCollapsed) {
-        for (let i = 0; i < selection.rangeCount; i++) {
-            if (selection.getRangeAt(i).intersectsNode(item)) return false;
+    if (content.dataset.vcpToolPresentation === 'legacy' && content.getElementsByClassName('expanded').length > 0) return false;
+    if (evictContext && 'selection' in evictContext) {
+        const selection = evictContext.selection;
+        if (selection) {
+            for (let i = 0; i < selection.rangeCount; i++) {
+                if (selection.getRangeAt(i).intersectsNode(item)) return false;
+            }
+        }
+    } else {
+        const selection = item.ownerDocument.defaultView.getSelection?.();
+        if (selection && selection.rangeCount > 0 && !selection.isCollapsed) {
+            for (let i = 0; i < selection.rangeCount; i++) {
+                if (selection.getRangeAt(i).intersectsNode(item)) return false;
+            }
         }
     }
     return true;
@@ -1670,19 +2373,26 @@ function evictMessageContent(item) {
 }
 async function restoreMessageContent(item, isValid) {
     const content = item.querySelector('.md-content');
-    const root = item.closest('[data-vcp-projectforge-root]');
+    const root = item.closest('[data-vcp-projectforge-root]') || mainRendererReferences.chatMessagesDiv;
     const session = getActiveRenderSessionId(root);
     const revision = content._vcpRenderRevision;
     const model = mainRendererReferences.currentChatHistoryRef.get().find(message => message.id === item.dataset.messageId);
     if (!model) throw new Error('Message no longer belongs to the current projection');
-    const prepared = prepareFinalTextForRender(model.id, model.content, model.role);
-    let text = prepared.text;
-    if (model.role === 'assistant') text = processAssistantScopedHtmlContent(text, item.id, item);
+    const prepare = source => {
+        const prepared = prepareFinalTextForRender(model.id, source, model.role);
+        const text = model.role === 'assistant' ? processAssistantScopedHtmlContent(prepared.text, item.id, item, { observeProjectForge: !Array.isArray(model.assistantSegments) }) : prepared.text;
+        return { ...prepared, text };
+    };
     const valid = () => isValid() && content._vcpRenderRevision === revision && isRenderSessionActive(session);
-    const html = await renderHistoryTemplate(text, {
-        message: model, settings: mainRendererReferences.globalSettingsRef.get(),
-        messageRole: prepared.role, depth: prepared.depth,
-    }, root, session, model, valid);
+    const settings = mainRendererReferences.globalSettingsRef.get();
+    const html = Array.isArray(model.assistantSegments)
+        ? await renderHostedHistoryTemplate(model.assistantSegments, source => prepare(source).text, item.ownerDocument,
+            { message: model, settings, messageRole: model.role, depth: calculateDepthByTurns(model.id, mainRendererReferences.currentChatHistoryRef.get()) },
+            root, session, model, valid)
+        : await (async () => {
+            const { text, role, depth } = prepare(model.content);
+            return renderHistoryTemplate(text, { message: model, settings, messageRole: role, depth }, root, session, model, valid);
+        })();
     if (!valid()) { releaseUnMountedHtml(html); return; }
     if (html === null) throw new Error('Render settings changed during offscreen restoration');
     delete item.dataset.vcpHeavyActivated;
@@ -1692,24 +2402,46 @@ async function restoreMessageContent(item, isValid) {
         messageId: model.id, message: model, renderSessionId: session,
         includeAttachments: true, runHeavy: true,
     });
-    if (isValid()) visibilityOptimizer.recheckVisibility?.();
+    if (isValid()) {
+        if (typeof visibilityOptimizer.recheckMessageVisibility === 'function') {
+            visibilityOptimizer.recheckMessageVisibility(item);
+        } else {
+            visibilityOptimizer.recheckVisibility?.();
+        }
+    }
 }
 let templateCompiler = null;
 
-async function renderHistoryTemplate(text, renderOptions, root, session, message, isValid = () => true) {
+function renderHostedHistoryTemplate(segments, prepare, document, renderOptions, root, session, message, isValid) {
+    const prepared = segments.map(segment => {
+        if (Array.isArray(segment?.tool_calls)) return segment;
+        return { content: typeof segment?.content === 'string' && segment.content ? prepare(segment.content) : '' };
+    });
+    const sync = () => renderHostedAssistantSegments(prepared, text => renderMarkdownToHtml(text, renderOptions), document);
+    if (!prepared.some(segment => segment.content && !Array.isArray(segment.tool_calls))) return sync();
+    const text = JSON.stringify(prepared.map(segment => Array.isArray(segment.tool_calls) ? null : segment.content));
+    return renderHistoryTemplate(text, renderOptions, root, session, message, isValid, { prepared, document, sync });
+}
+
+async function renderHistoryTemplate(text, renderOptions, root, session, message, isValid = () => true, hosted = null) {
+    const renderSync = hosted?.sync || (() => renderMarkdownToHtml(text, renderOptions));
     const parser = mainRendererReferences.markedInstance;
-    // Custom injected parsers/extensions have no cross-thread equivalence contract.
+    // Only the shared policy has an explicit cross-thread equivalence contract.
     if (!renderWorkerClient || options.contentProcessor || options.emoticonUrlFixer
         || (mainRendererReferences.flowlockProtocol
             && mainRendererReferences.flowlockProtocol !== mainRendererReferences.realm.flowlockProtocol)
         || parser?.constructor?.name !== 'Marked'
-        || parser.defaults?.renderer || parser.defaults?.tokenizer || parser.defaults?.hooks
+        || parser.defaults?.renderer
+        || (parser.defaults?.tokenizer && !hasOnlyMarkdownPolicyTokenizer(parser))
+        || parser.defaults?.hooks
         || parser.defaults?.walkTokens || parser.defaults?.extensions
         || isContextCheckpoint(message)
         || shouldBypassRenderHtmlCache(text)) {
-        return renderMarkdownToHtml(text, renderOptions);
+        return renderSync();
     }
-    const key = buildRenderHtmlCacheKey(text, renderOptions);
+    const key = hosted
+        ? `hosted|${buildRenderHtmlCacheKey(text, renderOptions)}|${buildRenderSourceFingerprint(JSON.stringify(hosted.prepared.map(segment => segment.tool_calls ?? null)))}`
+        : buildRenderHtmlCacheKey(text, renderOptions);
     const cached = getRenderHtmlCache(key);
     if (cached) {
         renderOptions.workerCompiled = true;
@@ -1719,13 +2451,14 @@ async function renderHistoryTemplate(text, renderOptions, root, session, message
     const selectionIdentity = JSON.stringify(mainRendererReferences.currentSelectedItemRef.get());
     const wasPresent = mainRendererReferences.currentChatHistoryRef.get().some(item => item.id === message.id);
     const originalContent = JSON.stringify(message.content);
+    const originalSegments = hosted && JSON.stringify(message.assistantSegments);
     const bridge = mainRendererReferences.pretextBridge;
-    const width = root.clientWidth;
+    const width = hosted ? 0 : root.clientWidth;
     const measure = width > 0 ? bridge?.getMeasurementOptions?.('body', width) || null : null;
     const result = await renderWorkerClient.submit(root, {
-        text, settings: { enableAiMessageButtons: renderOptions.settings?.enableAiMessageButtons },
+        text, hosted: Boolean(hosted), settings: { enableAiMessageButtons: renderOptions.settings?.enableAiMessageButtons },
         role: renderOptions.messageRole,
-        depth: renderOptions.depth, markdown: parser.defaults,
+        depth: renderOptions.depth, markdown: markdownWorkerOptions(parser),
         flowlock: Boolean(mainRendererReferences.flowlockProtocol),
         emoticons: /!\[|<img\b/i.test(text) ? emoticonUrlFixer.snapshot?.() || [] : [],
         measure,
@@ -1735,11 +2468,17 @@ async function renderHistoryTemplate(text, renderOptions, root, session, message
         || settingsIdentity !== JSON.stringify(mainRendererReferences.globalSettingsRef.get())
         || selectionIdentity !== JSON.stringify(mainRendererReferences.currentSelectedItemRef.get())
         || (wasPresent && !latest)
-        || (latest && JSON.stringify(latest.content) !== originalContent)) return null;
-    if (!result) return renderMarkdownToHtml(text, renderOptions);
-    const html = result.isolatedDomains
-        ? composeToolBatchHtml(result.parts, part => part, root.ownerDocument)
-        : result.parts[0] || '';
+        || (latest && (JSON.stringify(latest.content) !== originalContent
+            || (hosted && JSON.stringify(latest.assistantSegments) !== originalSegments)))) return null;
+    if (!result) return renderSync();
+    const document = hosted?.document || root.ownerDocument;
+    const compileParts = slot => slot.isolatedDomains
+        ? composeToolBatchHtml(slot.parts, part => part, document)
+        : slot.parts[0] || '';
+    const html = hosted
+        ? renderHostedAssistantSegments(hosted.prepared.map((segment, index) => result.slots[index] === null
+            ? segment : { content: compileParts(result.slots[index]) }), part => part, document)
+        : compileParts(result);
     const template = { html, tools: result.tools };
     renderOptions.workerCompiled = true;
     renderOptions.estimatedHeight = result.estimatedHeight;
@@ -1761,6 +2500,11 @@ function disposeRendererListeners() {
 }
 function disposeRendererResources() {
     rendererDisposed = true;
+    for (const controller of [...activeMermaidRepairControllers]) {
+        try { controller.abort(); } catch { /* abort cleanup */ }
+    }
+    activeMermaidRepairControllers.clear();
+    autoRepairedMermaidKeys.clear();
     invalidateRenderSession();
     for (const content of [...ownedAnimationContents]) {
         try { cleanupAnimationsInContent(content); } catch (error) { console.warn('[Animation] renderer cleanup failed:', error); }
@@ -1808,6 +2552,8 @@ function invalidateRenderSession(root = null) {
     if (ownerRoot) {
         // Navigation/teardown must never leave a retained root visually hidden.
         delete ownerRoot.dataset.vcpHistoryPresentation;
+        ownerRoot._vcpHistoryPhase?.spacer.remove();
+        delete ownerRoot._vcpHistoryPhase;
         renderWorkerClient?.cancel(ownerRoot);
         renderTaskOwner.revoke(ownerRoot);
     }
@@ -1926,6 +2672,11 @@ function removeMessageById(messageId, saveHistory = false, root = mainRendererRe
 }
 
 function clearChat(root = mainRendererReferences.chatMessagesDiv) {
+    for (const controller of [...activeMermaidRepairControllers]) {
+        try { controller.abort(); } catch { /* abort cleanup */ }
+    }
+    activeMermaidRepairControllers.clear();
+    autoRepairedMermaidKeys.clear();
     projectForgeTopicSurface.clear(root);
     invalidateRenderSession(root);
     chartEmbedHost?.clear();
@@ -1942,12 +2693,22 @@ function clearChat(root = mainRendererReferences.chatMessagesDiv) {
 
     if (root) {
         // --- NEW: Cleanup all messages before clearing the container ---
-        const allMessages = root.querySelectorAll('.message-item');
-        allMessages.forEach(item => {
-            cleanupMessageDomResources(item, item.dataset?.messageId || null);
-        });
+        // Pass 1 (pure read while DOM is untouched): record layout metrics and heights.
+        refreshCachedScrollbarMetrics(root);
+        const shellWidth = root.clientWidth || cachedShellWidth;
+        const containerWidth = root.closest?.('.chat-messages-container')?.clientWidth || shellWidth;
+        cachedShellWidth = shellWidth;
+        const allMessages = [...root.querySelectorAll('.message-item')];
+        for (let i = 0; i < allMessages.length; i++) {
+            recordKnownMessageHeight(allMessages[i], { shellWidth, rootWidth: containerWidth });
+        }
 
-        root.innerHTML = '';
+        // Pass 2 (detach once, then release resources off-DOM without 80x reflow/restyle).
+        root.replaceChildren();
+        for (let i = 0; i < allMessages.length; i++) {
+            const item = allMessages[i];
+            cleanupMessageDomResources(item, item.dataset?.messageId || null);
+        }
     }
     mainRendererReferences.currentChatHistoryRef.set([]); // Clear the history array via its ref
     mainRendererReferences.messageCommands.updateSendButtonState?.();
@@ -1974,6 +2735,7 @@ function initializeMessageRenderer(refs) {
     mainRendererReferences.chatMessagesDiv.setAttribute('data-vcp-projectforge-root', '');
     projectForgeTopicSurface.replaceHistory(mainRendererReferences.chatMessagesDiv, mainRendererReferences.currentChatHistoryRef.get());
 
+    applyMarkdownPolicy(mainRendererReferences.markedInstance);
     templateCompiler = createRenderTemplateCompiler({ mainRendererReferences, contentProcessor, fixEmoticonUrlsInMarkdown, deferToolRequest, registerLazyTool, toolResultFullContentMap });
     contentPipeline = templateCompiler;
     contentRuntime = createContentRuntime({ pipeline: { process: (text, options) => ({ text: templateCompiler.processStream(text), state: {} }) } });
@@ -1997,7 +2759,24 @@ function initializeMessageRenderer(refs) {
     visibilityOptimizer.initializeVisibilityOptimizer(scrollContainer || mainRendererReferences.chatMessagesDiv);
     offscreenWindow?.destroy();
     offscreenWindow = options.enableOffscreenEviction === false ? null : createOffscreenDomWindow({
-        canEvict: canEvictMessage, evict: evictMessageContent, restore: restoreMessageContent,
+        canEvict: canEvictMessage,
+        evict: evictMessageContent,
+        restore: restoreMessageContent,
+        evictBatchSize: options.offscreenEvictBatchSize ?? 12,
+        onEvicted: (item, dims) => {
+            const id = item?.dataset?.messageId;
+            const history = mainRendererReferences.currentChatHistoryRef?.get?.();
+            const model = findMessageInHistory(history, id);
+            const renderRoot = mainRendererReferences?.chatMessagesDiv;
+            if (!cachedOverflowShellWidth) refreshCachedScrollbarMetrics(renderRoot);
+            recordKnownMessageHeight(item, {
+                ...dims,
+                shellWidth: cachedOverflowShellWidth || cachedShellWidth || dims?.rootWidth,
+                evictable: true,
+                previewText: readMessagePreviewText(item),
+                signature: computeMessageSourceSignature(model),
+            });
+        },
     });
     offscreenWindow?.initialize(scrollContainer || mainRendererReferences.chatMessagesDiv);
 
@@ -2016,6 +2795,14 @@ function initializeMessageRenderer(refs) {
     });
 
     // --- Event Delegation ---
+    ownRendererListener(mainRendererReferences.chatMessagesDiv, 'scroll', (e) => {
+        const target = e.target;
+        if (!target || target === mainRendererReferences.chatMessagesDiv) return;
+        const msg = target.closest?.('.message-item');
+        if (msg && (target.scrollTop || target.scrollLeft)) {
+            msg.dataset.vcpHasInnerScroll = '1';
+        }
+    }, { capture: true, passive: true });
     ownRendererListener(mainRendererReferences.chatMessagesDiv, 'click', (e) => {
         // 0. 工具结果删除按钮（位于 header 内，必须先于折叠逻辑处理）
         const toolResultDeleteBtn = e.target.closest('.vcp-tool-result-delete-btn');
@@ -2184,7 +2971,9 @@ function initializeMessageRenderer(refs) {
         interruptHandler: mainRendererReferences.interruptHandler,
         showForwardModal: mainRendererReferences.showForwardModal,
         ensureAudioContext: mainRendererReferences.ensureAudioContext,
-        updateMessageContent: updateMessageContent, // 🟢 新增：传递 updateMessageContent
+        updateMessageContent,
+        hashToolCard: hashStringFNV1a,
+        isMessageActive: messageId => streamManager.isMessageActive?.(messageId),
         extractSpeakableTextFromContentElement: extractSpeakableTextFromContentElement,
     });
 
@@ -2204,6 +2993,10 @@ function initializeMessageRenderer(refs) {
             }
         },
         chatMessagesDiv: mainRendererReferences.chatMessagesDiv,
+        presentStreamTools(content) {
+            bindLazyTools(content);
+            toolPresentation?.apply(content);
+        },
         parseTail: parseStreamTailMarkdown,
         parseFull: parseFullMarkdown,
         prepareFinalTextForRender: prepareFinalTextForRender,
@@ -2218,6 +3011,7 @@ function initializeMessageRenderer(refs) {
         runTextHighlights: contentProcessor.highlightAllPatternsInMessage,
         preprocessFullContent: preprocessFullContent,
         processAssistantScopedHtmlContent,
+        prepareAnimationIslands,
         cleanupStreamContent: contentDiv => {
             cleanupAnimationsInContent(contentDiv);
             releaseLazyTools(contentDiv);
@@ -2225,9 +3019,9 @@ function initializeMessageRenderer(refs) {
             contentProcessor.cleanupPreviewsInContent(contentDiv);
             imageHandler.cleanupContent?.(contentDiv);
         },
-        observeStreamSource: (content, messageItem) => {
+        observeStreamSource: (content, messageItem, assistantSegments) => {
             const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences.chatMessagesDiv;
-            projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content });
+            projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content, assistantSegments });
         },
         updateStreamScopedCss: (chunks, scopeId, messageItem) => {
             const css = chunks.filter(Boolean).join('\n');
@@ -2237,7 +3031,7 @@ function initializeMessageRenderer(refs) {
         findToolRequestEnd: (text, startIndex) => findToolRequestEnd(text, startIndex),
         removeSpeakerTags: contentProcessor.removeSpeakerTags,
         ensureNewlineAfterCodeBlock: contentProcessor.ensureNewlineAfterCodeBlock,
-        ensureSpaceAfterTilde: contentProcessor.ensureSpaceAfterTilde,
+
         removeIndentationFromCodeBlockMarkers: contentProcessor.removeIndentationFromCodeBlockMarkers,
         deIndentMisinterpretedCodeBlocks: contentProcessor.deIndentMisinterpretedCodeBlocks, // 🟢 传递新函数
         processStartEndMarkers: contentProcessor.processStartEndMarkers, // 🟢 传递安全处理函数
@@ -2645,6 +3439,43 @@ function getAttachmentFileVisualDescriptor(name = '', type = '') {
     };
 }
 
+const ATTACHMENT_HOLD_VISUAL_DELAY_MS = 180;
+const ATTACHMENT_HOLD_DELETE_MS = 2000;
+const ATTACHMENT_HOLD_RING_SVG = `<svg class="message-attachment-hold-ring" viewBox="0 0 28 28" aria-hidden="true"><circle class="hold-ring-track" cx="14" cy="14" r="12" /><circle class="hold-ring-progress" cx="14" cy="14" r="12" /></svg>`;
+
+function syncAttachmentVisibilityDom(wrapper, eyeBtn, targetHidden) {
+    if (!wrapper) return;
+    const hidden = targetHidden === true;
+    wrapper.classList.toggle('is-hidden', hidden);
+    wrapper.dataset.vcpAttachmentHidden = hidden ? 'true' : 'false';
+
+    if (eyeBtn) {
+        const title = hidden
+            ? '当前已从上下文隐藏（左键恢复注入 · 右键或长按2秒移除）'
+            : '当前已注入上下文（左键隐藏 · 右键或长按2秒移除）';
+        eyeBtn.classList.toggle('is-hidden', hidden);
+        eyeBtn.dataset.vcpHidden = hidden ? 'true' : 'false';
+        eyeBtn.title = title;
+        eyeBtn.setAttribute('aria-label', title);
+        eyeBtn.setAttribute('aria-pressed', hidden ? 'true' : 'false');
+        const iconSlot = eyeBtn.querySelector('.message-attachment-eye-icon');
+        if (iconSlot) {
+            iconSlot.innerHTML = hidden ? TOOL_RESULT_HIDE_ICON : TOOL_RESULT_SHOW_ICON;
+        }
+    }
+
+    let badge = wrapper.querySelector(':scope > .message-attachment-hidden-badge');
+    if (hidden && !badge) {
+        badge = wrapper.ownerDocument.createElement('span');
+        badge.className = 'message-attachment-hidden-badge';
+        badge.textContent = '已隐藏';
+        badge.title = '此附件已从上下文隐藏，不会发送给AI（点击小眼睛可随时恢复）';
+        wrapper.appendChild(badge);
+    } else if (!hidden && badge) {
+        badge.remove();
+    }
+}
+
 async function renderAttachments(message, contentDiv) {
     const { electronAPI } = mainRendererReferences;
     if (message.attachments && message.attachments.length > 0) {
@@ -2655,17 +3486,51 @@ async function renderAttachments(message, contentDiv) {
         message.attachments.forEach((att, index) => {
             const wrapper = ownerDocument.createElement('div');
             wrapper.classList.add('message-attachment-wrapper');
+            wrapper.dataset.attachmentIndex = String(index);
+            if (att._clientEditUid) wrapper.dataset.clientEditUid = String(att._clientEditUid);
+
+            const isLiveRef = att.isLiveReference === true || att._fileManagerData?.isLiveReference === true;
+            const liveSourcePath = att.sourcePath || att._fileManagerData?.sourcePath || '';
+            const getCurrentScope = () => ({
+                itemType: mainRendererReferences.currentSelectedItemRef?.get?.()?.type || 'agent',
+                itemId: mainRendererReferences.currentSelectedItemRef?.get?.()?.id || null,
+                topicId: mainRendererReferences.currentTopicIdRef?.get?.() || null,
+            });
+            const isMessageMutatingLocked = () => {
+                const msgEl = wrapper.closest?.('.message-item');
+                return Boolean(
+                    msgEl?.classList?.contains('streaming')
+                    || msgEl?.classList?.contains('thinking')
+                    || streamManager?.isMessageActive?.(message.id)
+                );
+            };
 
             let attachmentElement;
             if (att.type.startsWith('image/')) {
                 attachmentElement = ownerDocument.createElement('img');
                 attachmentElement.src = att.src;
                 attachmentElement.alt = `附件图片: ${att.name}`;
-                attachmentElement.title = `点击在新窗口预览: ${att.name}`;
+                attachmentElement.title = `点击预览或标注编辑: ${att.name}`;
                 attachmentElement.classList.add('message-attachment-image-thumbnail');
+                const releaseImageDims = imageHandler.prepareAttachmentImage?.(attachmentElement, att.src);
                 const onImageClick = (e) => {
                     e.stopPropagation();
                     const currentTheme = ownerDocument.body?.classList.contains('light-theme') ? 'light' : 'dark';
+                    const editHelper = globalThis.VCPAttachmentEditHelper;
+                    if (editHelper?.openImageAttachment) {
+                        editHelper.openImageAttachment({
+                            attachment: att,
+                            targetKind: 'message',
+                            messageId: message.id,
+                            attachmentIndex: index,
+                            scope: getCurrentScope(),
+                            theme: currentTheme,
+                            electronAPI,
+                            uiHelper: mainRendererReferences.uiHelper,
+                            doc: ownerDocument,
+                        });
+                        return;
+                    }
                     electronAPI.openImageViewer({ src: att.src, title: att.name, theme: currentTheme });
                 };
                 const onImageContextMenu = (e) => {
@@ -2675,6 +3540,7 @@ async function renderAttachments(message, contentDiv) {
                 attachmentElement.addEventListener('click', onImageClick);
                 attachmentElement.addEventListener('contextmenu', onImageContextMenu);
                 attachmentElement._vcpAttachmentCleanup = () => {
+                    releaseImageDims?.();
                     attachmentElement.removeEventListener('click', onImageClick);
                     attachmentElement.removeEventListener('contextmenu', onImageContextMenu);
                 };
@@ -2701,14 +3567,43 @@ async function renderAttachments(message, contentDiv) {
                         }
                     })();
                 attachmentElement.classList.add('message-attachment-file', `message-attachment-file--${fileVisual.kind}`);
-                attachmentElement.title = isPythonAttachment
-                    ? `使用记事本打开（不会执行）: ${att.name}`
-                    : `点击打开文件: ${att.name}`;
+                attachmentElement.title = isLiveRef
+                    ? `点击编辑实时源文件: ${liveSourcePath || att.name}`
+                    : (isPythonAttachment
+                        ? `安全文本编辑器打开（不会执行）: ${att.name}`
+                        : `点击打开或编辑附件: ${att.name}`);
                 const onFileClick = async (e) => {
                     e.preventDefault();
                     // 阻止聊天区的全局链接委托再次按系统文件关联打开同一个附件。
-                    // 对 .py 而言，二次打开可能直接触发 Python 解释器执行。
+                    // 对 .py/.bat/.ps1/.js 等可执行脚本而言，二次打开可能触发脚本执行。
                     e.stopPropagation();
+
+                    const editHelper = globalThis.VCPAttachmentEditHelper;
+                    if (editHelper?.openFileAttachment) {
+                        await editHelper.openFileAttachment({
+                            attachment: att,
+                            targetKind: 'message',
+                            messageId: message.id,
+                            attachmentIndex: index,
+                            scope: getCurrentScope(),
+                            electronAPI,
+                            uiHelper: mainRendererReferences.uiHelper,
+                            doc: ownerDocument,
+                            onReplaceAttachment: async (updatedFileData) => {
+                                await mainRendererReferences.messageCommands.replaceAttachmentInMessage?.(
+                                    message.id,
+                                    {
+                                        clientEditUid: att._clientEditUid || att._fileManagerData?._clientEditUid,
+                                        attachmentId: att.id || att._fileManagerData?.id,
+                                        src: att.src,
+                                        attachmentIndex: index,
+                                    },
+                                    updatedFileData
+                                );
+                            },
+                        });
+                        return;
+                    }
 
                     if (!att.src.startsWith('file://')) {
                         console.warn("Cannot open local file attachment", att.src);
@@ -2725,7 +3620,7 @@ async function renderAttachments(message, contentDiv) {
                             }
                         } catch (error) {
                             console.error('[MessageRenderer] Failed to open Python attachment safely:', error);
-                                mainRendererReferences.uiHelper?.showToastNotification?.(`无法用记事本打开 Python 附件: ${error.message}`, 'error');
+                            mainRendererReferences.uiHelper?.showToastNotification?.(`无法用记事本打开 Python 附件: ${error.message}`, 'error');
                         }
                     } else if (electronAPI.sendOpenExternalLink) {
                         electronAPI.sendOpenExternalLink(att.src);
@@ -2748,7 +3643,7 @@ async function renderAttachments(message, contentDiv) {
                 if (isScannedPdf) {
                     const pages = pdfMeta?.totalPages || att.imageFrames?.length || att._fileManagerData?.imageFrames?.length;
                     displayName += pages ? ` [扫描件·${pages}页]` : ` [扫描件]`;
-                    attachmentElement.title = `点击打开文件: ${att.name} (扫描版·已提供多模态图像)`;
+                    attachmentElement.title = `点击打开或编辑文件: ${att.name} (扫描版·已提供多模态图像)`;
                 } else if (isPdf && pdfMeta?.totalPages) {
                     displayName += ` [${pdfMeta.totalPages}页]`;
                 }
@@ -2758,20 +3653,130 @@ async function renderAttachments(message, contentDiv) {
             }
             if (attachmentElement) {
                 wrapper.appendChild(attachmentElement);
-                // 添加删除按钮
-                const removeBtn = ownerDocument.createElement('div');
-                removeBtn.className = 'message-attachment-remove-btn';
-                removeBtn.innerHTML = '&times;';
-                removeBtn.title = '移除此附件';
-                const onRemoveClick = (e) => {
-                    e.preventDefault(); e.stopPropagation();
-                    if (mainRendererReferences.messageCommands.removeAttachmentFromMessage) {
-                        mainRendererReferences.messageCommands.removeAttachmentFromMessage(message.id, index);
+                // 添加小眼睛显隐按钮（左键切换上下文显隐，右键直删，左键长按 2 秒蓄力删除）
+                const eyeBtn = ownerDocument.createElement('button');
+                eyeBtn.type = 'button';
+                eyeBtn.className = 'message-attachment-eye-btn';
+                const eyeIconSpan = ownerDocument.createElement('span');
+                eyeIconSpan.className = 'message-attachment-eye-icon';
+                eyeBtn.appendChild(eyeIconSpan);
+                eyeBtn.insertAdjacentHTML('beforeend', ATTACHMENT_HOLD_RING_SVG);
+
+                let isHidden = att.hiddenInContext === true;
+                syncAttachmentVisibilityDom(wrapper, eyeBtn, isHidden);
+
+                let visualTimer = null;
+                let deleteTimer = null;
+                let holdEngaged = false;
+                let suppressNextClick = false;
+                let toggleBusy = false;
+
+                const clearHoldTimers = () => {
+                    if (visualTimer !== null) {
+                        clearTimeout(visualTimer);
+                        visualTimer = null;
+                    }
+                    if (deleteTimer !== null) {
+                        clearTimeout(deleteTimer);
+                        deleteTimer = null;
+                    }
+                    eyeBtn.classList.remove('is-charging');
+                };
+
+                const triggerDelete = () => {
+                    if (isMessageMutatingLocked()) {
+                        mainRendererReferences.uiHelper?.showToastNotification?.('消息正在生成中，暂时无法移除附件', 'warning');
+                        return;
+                    }
+                    mainRendererReferences.messageCommands.removeAttachmentFromMessage?.(message.id, index);
+                };
+
+                const onPointerDown = (e) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    clearHoldTimers();
+                    holdEngaged = false;
+                    suppressNextClick = false;
+
+                    visualTimer = setTimeout(() => {
+                        visualTimer = null;
+                        holdEngaged = true;
+                        eyeBtn.classList.add('is-charging');
+                    }, ATTACHMENT_HOLD_VISUAL_DELAY_MS);
+
+                    deleteTimer = setTimeout(() => {
+                        deleteTimer = null;
+                        suppressNextClick = true;
+                        holdEngaged = false;
+                        eyeBtn.classList.remove('is-charging');
+                        triggerDelete();
+                    }, ATTACHMENT_HOLD_DELETE_MS);
+                };
+
+                const onPointerCancelOrUp = (e) => {
+                    if (e?.type === 'pointerup' && e.button !== 0) return;
+                    if (holdEngaged) {
+                        suppressNextClick = true;
+                    }
+                    holdEngaged = false;
+                    clearHoldTimers();
+                };
+
+                const onEyeClick = async (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (suppressNextClick) {
+                        suppressNextClick = false;
+                        return;
+                    }
+                    if (toggleBusy) return;
+                    if (isMessageMutatingLocked()) {
+                        mainRendererReferences.uiHelper?.showToastNotification?.('消息正在生成中，暂时无法修改附件显隐状态', 'warning');
+                        return;
+                    }
+                    const toggleCmd = mainRendererReferences.messageCommands.toggleAttachmentVisibilityInMessage;
+                    if (typeof toggleCmd !== 'function') {
+                        triggerDelete();
+                        return;
+                    }
+                    toggleBusy = true;
+                    const nextHidden = !isHidden;
+                    try {
+                        const result = await toggleCmd(message.id, index, nextHidden);
+                        if (result?.success) {
+                            isHidden = result.hiddenInContext === true;
+                            syncAttachmentVisibilityDom(wrapper, eyeBtn, isHidden);
+                        }
+                    } finally {
+                        toggleBusy = false;
                     }
                 };
-                removeBtn.addEventListener('click', onRemoveClick);
-                removeBtn._vcpAttachmentCleanup = () => removeBtn.removeEventListener('click', onRemoveClick);
-                wrapper.appendChild(removeBtn);
+
+                const onEyeContextMenu = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    clearHoldTimers();
+                    holdEngaged = false;
+                    suppressNextClick = false;
+                    triggerDelete();
+                };
+
+                eyeBtn.addEventListener('pointerdown', onPointerDown);
+                eyeBtn.addEventListener('pointerup', onPointerCancelOrUp);
+                eyeBtn.addEventListener('pointerleave', onPointerCancelOrUp);
+                eyeBtn.addEventListener('pointercancel', onPointerCancelOrUp);
+                eyeBtn.addEventListener('click', onEyeClick);
+                eyeBtn.addEventListener('contextmenu', onEyeContextMenu);
+                eyeBtn._vcpAttachmentCleanup = () => {
+                    clearHoldTimers();
+                    eyeBtn.removeEventListener('pointerdown', onPointerDown);
+                    eyeBtn.removeEventListener('pointerup', onPointerCancelOrUp);
+                    eyeBtn.removeEventListener('pointerleave', onPointerCancelOrUp);
+                    eyeBtn.removeEventListener('pointercancel', onPointerCancelOrUp);
+                    eyeBtn.removeEventListener('click', onEyeClick);
+                    eyeBtn.removeEventListener('contextmenu', onEyeContextMenu);
+                };
+                wrapper.appendChild(eyeBtn);
                 attachmentsContainer.appendChild(wrapper);
             }
         });
@@ -2799,7 +3804,9 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
         runHeavy = true,
         includeAttachments = true,
         deferHighlights = true,
-        processScripts = true
+        processScripts = true,
+        mountStableIslands = false,
+        allowAutoMermaidRepair = false
     } = options;
 
     const messageItem = contentDiv.closest?.('.message-item');
@@ -2814,19 +3821,60 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
     };
 
     if (typeof rawHtml === 'string') {
+        // Preserve exact-source island instances across the canonical replacement.
+        // Detach/replace/reattach synchronously: no callback sees a disconnected root.
+        const retained = [];
+        const records = animationIslandsByMessage.get(messageItem);
+        if (processScripts && records) {
+            for (const record of records.values()) {
+                if (record.node && contentDiv.contains(record.node)
+                    && record.controller?.isCurrent()
+                    && record.controller.executionStatus === 'ready'
+                    && rawHtml.includes(`data-vcp-animation-island="${record.key}"`)) {
+                    record.node.remove();
+                    retained.push(record);
+                }
+            }
+        }
         cleanupAnimationsInContent(contentDiv);
         chartEmbedHost?.beforeReplace(contentDiv);
         toolPresentation?.capture(contentDiv);
+        cleanupMermaidViewers(contentDiv);
         // 替换 innerHTML 前必须释放旧子树上的预览 iframe、window message 监听器、
         // 动画/WebGL 资源及大工具结果完整文本。
         releaseLazyTools(contentDiv, rawHtml);
         cleanupChatMedia(contentDiv);
         cleanupToolResultFullContentForRoot(contentDiv);
         contentProcessor.cleanupPreviewsInContent(contentDiv);
-        imageHandler.setContentAndProcessImages(contentDiv, rawHtml, messageId);
+        try {
+            imageHandler.setContentAndProcessImages(contentDiv, rawHtml, messageId);
+            for (const record of retained) {
+                const replacement = [...contentDiv.querySelectorAll('[data-vcp-animation-island]')]
+                    .find(node => node.dataset.vcpAnimationIsland === record.key);
+                if (replacement) replacement.replaceWith(record.node);
+                else cleanupAnimationsInContent(record.node);
+            }
+        } catch (error) {
+            for (const record of retained) cleanupAnimationsInContent(record.node);
+            throw error;
+        }
+        if (records) {
+            for (const [key, record] of records) {
+                if (record.node && !record.node.isConnected) records.delete(key);
+            }
+        }
     }
 
     if (!isStillValid()) return;
+
+    // 新 HTML 一写入就套用工具呈现：下面渲染附件要 await，期间可能出帧，
+    // 不能让未折叠的原始工具卡片先露出来。
+    let toolsPresented = false;
+    if (typeof rawHtml === 'string') {
+        bindLazyTools(contentDiv);
+        toolPresentation?.apply(contentDiv);
+        toolsPresented = true;
+    }
 
     if (includeAttachments && message) {
         const existingAttachments = contentDiv.querySelector('.message-attachments');
@@ -2838,17 +3886,21 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
             });
             existingAttachments.remove();
         }
-        await renderAttachments(message, contentDiv);
-        // 不在旧任务中扫描删除附件：同一节点可能已被新 revision 重新挂载。
-        // 新渲染开始时的统一 DOM 资源清理负责释放旧附件。
-        if (!isStillValid()) return;
+        if (Array.isArray(message.attachments) && message.attachments.length > 0) {
+            await renderAttachments(message, contentDiv);
+            // 不在旧任务中扫描删除附件：同一节点可能已被新 revision 重新挂载。
+            // 新渲染开始时的统一 DOM 资源清理负责释放旧附件。
+            if (!isStillValid()) return;
+        }
         contentDiv.dataset.vcpAttachmentsProcessed = 'true';
     }
 
     if (!isStillValid()) return;
 
-    bindLazyTools(contentDiv);
-    toolPresentation?.apply(contentDiv);
+    if (!toolsPresented) {
+        bindLazyTools(contentDiv);
+        toolPresentation?.apply(contentDiv);
+    }
 
     // 原生 audio 负责媒体播放，自定义控件层负责一致的主题与交互。
     // 放在附件渲染之后，可同时覆盖 Markdown HTML 音频和消息附件音频。
@@ -2872,7 +3924,11 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
         contentProcessor.processRenderedContent(contentDiv, settings);
     }
     if (!isStillValid()) return;
-    await renderMermaidDiagrams(contentDiv);
+    await renderMermaidDiagrams(contentDiv, {
+        messageId: messageId || message?.id || messageItem?.dataset?.messageId || null,
+        renderSessionId,
+        allowAutoMermaidRepair: allowAutoMermaidRepair === true && (!message || message.role === 'assistant'),
+    });
 
     if (!isStillValid()) return;
 
@@ -2894,8 +3950,9 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
     }
 
     if (!isStillValid()) return;
-    // stable block 会在终态被规范整树替换；提前执行脚本会把 rAF、timer 和事件
-    // 绑定到即将销毁的局部 DOM。CSS 动画不依赖此处理器，可继续即时播放。
+    // Only strictly closed islands get independent mounts during streaming.
+    // Unrecognized scripts retain the terminal-only compatibility path.
+    if (mountStableIslands) mountStableAnimationIslands(contentDiv);
     if (processScripts) {
         processAnimationsInContent(contentDiv, visibilityOptimizer);
         if (!isStillValid()) {
@@ -2953,6 +4010,8 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         currentSelectedItem,
         { document: mainRendererReferences.document, window: mainRendererReferences.window }
     );
+    applyKnownMessageHeight(messageItem, message, renderRoot, renderContext.expectedShellWidth);
+    renderContext.batchOwned?.add(messageItem);
     // DOM 气泡拥有只用于交互解析的消息快照。JEV 的历史同步可能在右键事件
     // 到达时正处于替换窗口，不能因此让一个仍可见的气泡失去上下文菜单。
     messageItem._vcpMessageModel = message;
@@ -3106,11 +4165,26 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
     const isActiveStreamRequest = message.role === 'assistant'
         && typeof streamManager.isMessageActive === 'function'
         && streamManager.isMessageActive(message.id);
-    const messageTextIsEmpty = message.content === null
+    const hostedSegments = message.role === 'assistant' && Array.isArray(message.assistantSegments)
+        ? message.assistantSegments : null;
+    const messageTextIsEmpty = !hostedSegments && (message.content === null
         || message.content === undefined
-        || (typeof message.content === 'string' && message.content.trim() === '');
+        || (typeof message.content === 'string' && message.content.trim() === ''));
 
-    if (message.isThinking || (isActiveStreamRequest && messageTextIsEmpty)) {
+    const preEvictKnown = !appendToDom && renderContext.preEvictMap?.get?.(message.id);
+    if (preEvictKnown && !isActiveStreamRequest && !message.isThinking) {
+        contentDiv._vcpRenderRevision = 1;
+        messageItem._vcp_mountCold = () => {
+            retainMessagePreviewText(contentDiv, preEvictKnown.previewText);
+            return offscreenWindow?.observeCold?.(messageItem, {
+                shellHeight: preEvictKnown.shellHeight,
+                contentHeight: preEvictKnown.contentHeight,
+                content: contentDiv,
+                rootWidth: preEvictKnown.containerWidth || preEvictKnown.width,
+            }) === true;
+        };
+        messageItem._vcp_renderSessionId = renderSessionId;
+    } else if (message.isThinking || (isActiveStreamRequest && messageTextIsEmpty)) {
         contentDiv.innerHTML = `<span class="thinking-indicator">${message.content || '思考中'}<span class="thinking-indicator-dots">...</span></span>`;
         messageItem.classList.add(message.isThinking ? 'thinking' : 'streaming');
     } else {
@@ -3135,7 +4209,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
 
         if (message.role === 'user') {
             textToRender = prepareUserMessageText(textToRender);
-        } else if (message.role === 'assistant') {
+        } else if (message.role === 'assistant' && !hostedSegments) {
             textToRender = processAssistantScopedHtmlContent(textToRender, scopeId, messageItem);
         }
 
@@ -3157,18 +4231,27 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         // 核心修复：将正则规则应用移出 preprocessFullContent，以避免在流式传输的块上执行
         // 这样可以确保正则表达式在完整的消息内容上运行
         const agentConfigForRegex = currentSelectedItem?.config || currentSelectedItem;
-        if (agentConfigForRegex?.stripRegexes && Array.isArray(agentConfigForRegex.stripRegexes)) {
-            textToRender = applyFrontendRegexRules(textToRender, agentConfigForRegex.stripRegexes, message.role, depth);
-        }
+        const applyDisplayRules = source => Array.isArray(agentConfigForRegex?.stripRegexes)
+            ? applyFrontendRegexRules(source, agentConfigForRegex.stripRegexes, message.role, depth) : source;
+        if (!hostedSegments) textToRender = applyDisplayRules(textToRender);
         // --- 正则规则应用结束 ---
 
         const templateOptions = { message, settings: globalSettings, messageRole: message.role, depth };
-        let rawHtml = isInitialLoad && !appendToDom && !renderContext.forceSyncTemplate
-            ? await renderHistoryTemplate(textToRender, templateOptions, renderRoot, renderSessionId, message)
-            : renderMarkdownToHtml(textToRender, templateOptions);
+        const useHistoryTemplate = isInitialLoad && !appendToDom && !renderContext.forceSyncTemplate;
+        const prepareHostedSource = source => applyDisplayRules(
+            processAssistantScopedHtmlContent(source, scopeId, messageItem, { observeProjectForge: false }));
+        let rawHtml = hostedSegments
+            ? useHistoryTemplate
+                ? await renderHostedHistoryTemplate(hostedSegments, prepareHostedSource, messageItem.ownerDocument,
+                    templateOptions, renderRoot, renderSessionId, message)
+                : renderHostedAssistantSegments(hostedSegments, source => renderMarkdownToHtml(prepareHostedSource(source), templateOptions), messageItem.ownerDocument)
+            : useHistoryTemplate
+                ? await renderHistoryTemplate(textToRender, templateOptions, renderRoot, renderSessionId, message)
+                : renderMarkdownToHtml(textToRender, templateOptions);
         if (rawHtml === null || rendererDisposed || !isRenderSessionActive(renderSessionId)) {
             releaseUnMountedHtml(rawHtml);
             cleanupMessageDomResources(messageItem);
+            renderContext.batchOwned?.delete(messageItem);
             if (!rendererDisposed && isRenderSessionActive(renderSessionId) && !renderContext.forceSyncTemplate) {
                 const latest = mainRendererReferences.currentChatHistoryRef.get().find(item => item.id === message.id);
                 if (latest) return renderMessage(latest, isInitialLoad, appendToDom, renderSessionId,
@@ -3185,11 +4268,14 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         imageHandler.setContentAndProcessImages(contentDiv, rawHtml, message.id);
         contentDiv._vcpRenderRevision = 1;
         bindLazyTools(contentDiv);
+        // 工具卡片的折叠/分组/整轮折叠必须在首帧之前定好。历史加载会先显示基础 DOM
+        // 再做后处理；若等到后处理才套用，用户会先看到未折叠的原始卡片再收起。
+        toolPresentation?.apply(contentDiv);
 
         // [Pretext集成] 延后填充文本高度缓存，避免阻塞首屏与批量历史渲染。
         // 必须传入当前消息自己的内容节点；传聊天根会令 querySelector 始终命中
         // 第一条 .md-content，导致所有消息争用同一个 idle handle。
-        if (!templateOptions.workerCompiled) scheduleMessagePretextEstimate(message.id, textToRender, contentDiv);
+        if (hostedSegments || !templateOptions.workerCompiled) scheduleMessagePretextEstimate(message.id, textToRender, contentDiv);
         if (templateOptions.estimatedHeight > 0) contentDiv.dataset.vcpEstimatedHeight = String(templateOptions.estimatedHeight);
 
         const initialRevision = contentDiv._vcpRenderRevision;
@@ -3199,7 +4285,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         const runPostRenderProcessingOnce = async (postOptions = {}) => {
             if (!isRenderSessionActive(renderSessionId) || !messageItem.isConnected || !contentDiv.isConnected
                 || contentDiv._vcpRenderRevision !== initialRevision
-                || isActiveStreamRequest) {
+                || isActiveStreamRequest || streamManager.isMessageActive?.(message.id)) {
                 return;
             }
 
@@ -3209,7 +4295,8 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                 settings: globalSettings,
                 renderSessionId,
                 runHeavy: postOptions.runHeavy !== false,
-                includeAttachments: contentDiv.dataset.vcpAttachmentsProcessed !== 'true'
+                includeAttachments: contentDiv.dataset.vcpAttachmentsProcessed !== 'true',
+                allowAutoMermaidRepair: renderContext.allowAutoMermaidRepair === true && message.role === 'assistant'
             });
         };
 
@@ -3222,7 +4309,8 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
             return heavyProcessing;
         };
 
-        messageItem._vcp_activateHeavy = () => {
+        messageItem._vcp_activateHeavy = async () => {
+            if (heavyProcessing) await heavyProcessing;
             if (messageItem.dataset.vcpHeavyActivated === 'true') return;
             return runPostRenderProcessing({ runHeavy: true });
         };
@@ -3573,7 +4661,8 @@ async function renderFullMessage(messageId, fullContent, agentName, agentId, opt
         settings: globalSettings,
         renderSessionId: getActiveRenderSessionId(chatMessagesDiv),
         runHeavy: true,
-        includeAttachments: !!messageFromHistoryForRegex
+        includeAttachments: !!messageFromHistoryForRegex,
+        allowAutoMermaidRepair: options.allowAutoMermaidRepair === true && messageRoleForRender === 'assistant'
     });
 
     mainRendererReferences.uiHelper.scrollToBottom();
@@ -3653,8 +4742,8 @@ function cancelPretextEstimate(contentDiv) {
     pretextEstimateQueues.get(queueOwner)?.jobs.delete(contentDiv);
 }
 
-async function renderFullMessageProjection(messageId, fullContent, agentName, agentId, root = mainRendererReferences.chatMessagesDiv) {
-    return renderFullMessage(messageId, fullContent, agentName, agentId, { persistHistory: false, root });
+async function renderFullMessageProjection(messageId, fullContent, agentName, agentId, root = mainRendererReferences.chatMessagesDiv, options = {}) {
+    return renderFullMessage(messageId, fullContent, agentName, agentId, { ...options, persistHistory: false, root });
 }
 
 function updateMessageContent(messageId, newContent) {
@@ -3684,25 +4773,25 @@ function updateMessageContent(messageId, newContent) {
     // --- 应用前端正则规则 (修复流式处理问题) ---
     const currentSelectedItem = mainRendererReferences.currentSelectedItemRef.get();
     const agentConfigForRegex = currentSelectedItem?.config || currentSelectedItem;
-    if (agentConfigForRegex?.stripRegexes && Array.isArray(agentConfigForRegex.stripRegexes) && messageInHistory) {
-        textToRender = applyFrontendRegexRules(textToRender, agentConfigForRegex.stripRegexes, messageInHistory.role, depthForUpdate);
+    const role = messageInHistory?.role || 'assistant';
+    const segments = role === 'assistant' && reconcileEditedAssistantSegments(messageInHistory?.assistantSegments, newContent);
+    if (Array.isArray(segments)) {
+        const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences.chatMessagesDiv;
+        projectForgeTopicSurface.observe(root, { id: messageId, role, content: newContent, assistantSegments: segments });
     }
-    // --- 正则规则应用结束 ---
-    if ((messageInHistory?.role || 'assistant') === 'assistant') {
-        let scopedMessageId = messageItem.id;
-        if (!scopedMessageId) {
-            scopedMessageId = generateUniqueId();
-            messageItem.id = scopedMessageId;
+    const renderText = source => {
+        if (Array.isArray(agentConfigForRegex?.stripRegexes) && messageInHistory) {
+            source = applyFrontendRegexRules(source, agentConfigForRegex.stripRegexes, role, depthForUpdate);
         }
-        textToRender = processAssistantScopedHtmlContent(textToRender, scopedMessageId, messageItem);
-    }
-
-    const rawHtml = renderMarkdownToHtml(textToRender, {
-        message: messageInHistory,
-        settings: globalSettings,
-        messageRole: messageInHistory?.role || 'assistant',
-        depth: depthForUpdate
-    });
+        if (role === 'assistant') {
+            if (!messageItem.id) messageItem.id = generateUniqueId();
+            source = processAssistantScopedHtmlContent(source, messageItem.id, messageItem, { observeProjectForge: !Array.isArray(segments) });
+        }
+        return renderMarkdownToHtml(source, { message: messageInHistory, settings: globalSettings, messageRole: role, depth: depthForUpdate });
+    };
+    const rawHtml = Array.isArray(segments)
+        ? renderHostedAssistantSegments(segments, renderText, contentDiv.ownerDocument)
+        : renderText(textToRender);
 
     // --- Post-Render Processing (aligned with renderMessage logic) ---
 
@@ -3757,6 +4846,7 @@ function prepareUserMessageText(text) {
  */
 async function renderHistory(history, options = {}) {
     const renderRoot = options.root || mainRendererReferences.chatMessagesDiv;
+    cachedShellWidth = renderRoot?.clientWidth || cachedShellWidth;
     renderRoot.setAttribute('data-vcp-projectforge-root', '');
     projectForgeTopicSurface.replaceHistory(renderRoot, history || []);
     const renderSessionId = invalidateRenderSession(renderRoot);
@@ -3778,6 +4868,8 @@ async function renderHistory(history, options = {}) {
             batchSize = 10,
             batchDelay = 100
         } = options;
+        const lockHistoryPhase = renderRoot === mainRendererReferences.chatMessagesDiv
+            && history?.length > initialBatch;
 
         // 核心修复：在开始批量渲染前，只等待一次依赖项。
         await emoticonUrlFixer.initialize(mainRendererReferences.electronAPI);
@@ -3787,12 +4879,27 @@ async function renderHistory(history, options = {}) {
             return Promise.resolve();
         }
 
+        const expectedShellWidth = resolveExpectedOverflowShellWidth(renderRoot, history.length);
         const renderContext = {
             depthMap: buildTurnDepthMap(history),
             root: options.root || null,
+            deferHeavy: true,
+            expectedShellWidth,
             onFirstBatchMounted: async () => {
                 if (!isRenderSessionActive(renderSessionId)) return;
-                mainRendererReferences.uiHelper.scrollToBottom();
+                if (lockHistoryPhase) {
+                    const anchor = renderRoot.querySelector(':scope > .message-item');
+                    if (anchor) {
+                        const spacer = renderRoot.ownerDocument.createElement('div');
+                        spacer.className = 'vcp-subpixel-spacer';
+                        spacer.setAttribute('aria-hidden', 'true');
+                        spacer.style.cssText = 'height:0;flex:none;pointer-events:none;overflow-anchor:none';
+                        renderRoot.prepend(spacer);
+                        renderRoot._vcpHistoryPhase = { anchor, spacer, active: true };
+                    }
+                }
+                // Commit the starting viewport before any first-batch hot-zone decision.
+                mainRendererReferences.uiHelper.scrollToBottom({ immediate: true });
                 await revealFirstBatch();
                 // A second frame gives the revealed base content a paint
                 // opportunity before formula compilation starts in microtasks.
@@ -3805,32 +4912,94 @@ async function renderHistory(history, options = {}) {
             return await renderHistoryLegacy(history, renderSessionId, renderContext);
         }
 
-        console.debug(`[MessageRenderer] 开始分批渲染 ${history.length} 条消息，首批 ${initialBatch} 条，后续每批 ${batchSize} 条`);
+        // 若已知尾部少于 initialBatch 条消息的累计实测高度已超 3200px，则 initialBatch 内
+        // 更靠上的已淘汰大消息不必先全量挂载再立即回收，直接归入 olderMessages 走冷壳直出。
+        let effectiveInitialCount = Math.min(initialBatch, history.length);
+        if (offscreenWindow && expectedShellWidth > 0 && effectiveInitialCount > 2) {
+            const liveWidth = renderRoot?.clientWidth || cachedShellWidth || 0;
+            let tailHeight = 0;
+            let keepCount = 0;
+            for (let i = history.length - 1; i >= history.length - effectiveInitialCount; i--) {
+                const msg = history[i];
+                const known = msg?.id ? knownMessageHeights.get(msg.id) : null;
+                const widthMatches = Boolean(known && matchesShellWidth(known.width, expectedShellWidth, liveWidth));
+                if (keepCount >= 2
+                    && tailHeight > 3200
+                    && widthMatches
+                    && known.evictable === true
+                    && known.shellHeight > 0
+                    && known.contentHeight > 0
+                    && typeof known.previewText === 'string'
+                    && !msg.isThinking
+                    && !streamManager.isMessageActive?.(msg.id)
+                    && known.signature === computeMessageSourceSignature(msg)) {
+                    break;
+                }
+                keepCount++;
+                tailHeight += widthMatches ? known.shellHeight : 180;
+            }
+            if (keepCount >= 2 && keepCount < effectiveInitialCount) {
+                effectiveInitialCount = keepCount;
+            }
+        }
+
+        console.debug(`[MessageRenderer] 开始分批渲染 ${history.length} 条消息，首批 ${effectiveInitialCount} 条，后续每批 ${batchSize} 条`);
 
         // 分离最新的消息和历史消息
-        const latestMessages = history.slice(-initialBatch);
-        const olderMessages = history.slice(0, -initialBatch);
+        const latestMessages = history.slice(-effectiveInitialCount);
+        const olderMessages = history.slice(0, -effectiveInitialCount);
 
         // 第一阶段：立即渲染最新的消息
+        const hitsBeforeInitial = renderHtmlCacheStats.hits;
+        const missesBeforeInitial = renderHtmlCacheStats.misses;
+        const skipsBeforeInitial = renderHtmlCacheStats.skips;
         await renderMessageBatch(latestMessages, true, renderSessionId, renderContext);
         if (!isRenderSessionActive(renderSessionId)) return;
+        const initialCacheSignal = {
+            hits: renderHtmlCacheStats.hits - hitsBeforeInitial,
+            misses: renderHtmlCacheStats.misses - missesBeforeInitial,
+            skips: renderHtmlCacheStats.skips - skipsBeforeInitial,
+        };
         console.debug(`[MessageRenderer] 首批 ${latestMessages.length} 条最新消息已渲染`);
 
         // 第二阶段：分批渲染历史消息（从旧到新）
         if (olderMessages.length > 0) {
-            await renderOlderMessagesInBatches(olderMessages, batchSize, batchDelay, renderSessionId, renderContext);
+            const deferEvictionForWarm = (initialCacheSignal.hits > 0
+                && initialCacheSignal.misses === 0
+                && initialCacheSignal.skips === 0)
+                || olderMessages.some(msg => msg?.id && knownMessageHeights.get(msg.id)?.evictable === true);
+            if (deferEvictionForWarm) offscreenWindow?.setEvictionDeferred?.(true);
+            try {
+                await renderOlderMessagesInBatches(olderMessages, batchSize, batchDelay, renderSessionId, {
+                    ...renderContext,
+                    latestMessages,
+                    initialCacheSignal,
+                });
+            } finally {
+                if (deferEvictionForWarm) offscreenWindow?.setEvictionDeferred?.(false);
+            }
         }
 
         if (!isRenderSessionActive(renderSessionId)) return;
 
         // 最终滚动到底部
-        mainRendererReferences.uiHelper.scrollToBottom();
+        mainRendererReferences.uiHelper.scrollToBottom({ immediate: !!renderRoot._vcpHistoryPhase?.active });
         console.debug(`[MessageRenderer] 所有 ${history.length} 条消息渲染完成`);
     } finally {
+        // Retain the final spacer height until navigation, but stop adjusting it.
+        if (isRenderSessionActive(renderSessionId) && renderRoot._vcpHistoryPhase) {
+            renderRoot._vcpHistoryPhase.active = false;
+        }
         // Empty/error paths fail open; a stale load cannot reveal a newer load.
         if (isRenderSessionActive(renderSessionId)
             && renderRoot.dataset.vcpHistoryPresentation === 'preparing') {
             delete renderRoot.dataset.vcpHistoryPresentation;
+        }
+        if (isRenderSessionActive(renderSessionId)) {
+            const Ev = renderRoot?.ownerDocument?.defaultView?.CustomEvent;
+            if (typeof Ev === 'function') {
+                renderRoot.dispatchEvent(new Ev('vcp:history-render-settled'));
+            }
         }
     }
 }
@@ -3853,8 +5022,16 @@ function processDeferredMessageElement(el, renderSessionId, renderContext = {}) 
         if (typeof el._vcp_process === 'function') {
             delete el._vcp_process;
         }
+        delete el._vcp_mountCold;
         delete el._vcp_renderSessionId;
         return;
+    }
+
+    if (typeof el._vcp_mountCold === 'function') {
+        const mountedCold = el._vcp_mountCold();
+        delete el._vcp_mountCold;
+        delete el._vcp_renderSessionId;
+        if (mountedCold) return;
     }
 
     observeRenderedMessage(el);
@@ -3874,61 +5051,63 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
     if (!isRenderSessionActive(renderSessionId)) return;
 
     const renderRoot = renderContext.root || mainRendererReferences.chatMessagesDiv;
-    const fragment = renderRoot.ownerDocument.createDocumentFragment();
-    const messageElements = [];
-
-    // 使用 Promise.allSettled 避免单个失败影响整体
-    const results = await Promise.allSettled(
-        messages.map(msg => renderMessage(msg, true, false, renderSessionId, renderContext))
-    );
-
-    results.forEach((result, index) => {
-        if (result.status === 'fulfilled' && result.value) {
-            messageElements.push(result.value);
-        } else {
-            console.error(`Failed to render message ${messages[index].id}:`,
-                result.reason);
-        }
-    });
-
-    if (!isRenderSessionActive(renderSessionId)) return;
-
-    // 一次性添加到 fragment
-    messageElements.forEach(el => fragment.appendChild(el));
-
-    // 使用 owner-managed animation frame，Surface teardown 会取消并等待它。
-    return renderTaskOwner.animationFrame(renderRoot, async () => {
-            if (!isRenderSessionActive(renderSessionId)) return;
-
-            // 在异步批次构建期间，活动流恢复可能已经挂载了相同 message id。
-            // 不能只删除 fragment 中的历史快照，否则实时节点会留在旧位置并被
-            // 随后追加的历史消息压到顶部。把实时节点移动到快照槽位，才能同时
-            // 保持唯一身份和 history 数组定义的最终楼层。
-            messageElements.forEach((el, index) => {
-                const messageId = el.dataset?.messageId;
-                if (!messageId) return;
-                const mounted = renderRoot.querySelector(`.message-item[data-message-id="${messageId}"]`);
-                if (mounted && mounted !== el) {
-                    cleanupMessageDomResources(el);
-                    el.replaceWith(mounted);
-                    messageElements[index] = mounted;
-                }
-            });
-
-            // Step 1: Append all elements to the DOM at once.
-            renderRoot.appendChild(fragment);
-            mainRendererReferences.messageCommands.syncNextUiEmptyStateWithMessages?.();
-
-            await renderContext.onFirstBatchMounted?.();
-            if (!isRenderSessionActive(renderSessionId)) return;
-            // The owner tracks completion, including time-sliced math work.
-            await Promise.all(messageElements.map(el => processDeferredMessageElement(el, renderSessionId, renderContext)));
-
-            if (scrollToBottom && isRenderSessionActive(renderSessionId)) {
-                mainRendererReferences.uiHelper.scrollToBottom();
+    const batchOwned = new Set();
+    const context = { ...renderContext, batchOwned };
+    const build = async msg => {
+        try { return await renderMessage(msg, true, false, renderSessionId, context); }
+        catch (error) { console.error(`Failed to render message ${msg.id}:`, error); return null; }
+    };
+    try {
+        const snapshots = [];
+        if (context.prependHistory && context.warmBatch !== true) {
+            for (const msg of messages) {
+                if (!isRenderSessionActive(renderSessionId)) return;
+                snapshots.push(await build(msg));
             }
-            return messageElements;
-    });
+        } else snapshots.push(...await Promise.all(messages.map(build)));
+        if (!isRenderSessionActive(renderSessionId)) return;
+
+        const schedule = (context.prependHistory && context.warmBatch !== true)
+            ? renderTaskOwner.idle
+            : renderTaskOwner.animationFrame;
+        return await schedule(renderRoot, async () => {
+            if (!isRenderSessionActive(renderSessionId)) return;
+            const fragment = renderRoot.ownerDocument.createDocumentFragment();
+            const mounted = [];
+            const seen = new Set();
+            // Resolve each slot at commit. Until now a borrowed node remained
+            // connected and a cancelled batch could not steal a stream's DOM.
+            for (const snapshot of snapshots) {
+                if (!snapshot) continue;
+                const id = snapshot.dataset.messageId;
+                if (seen.has(id)) continue;
+                const live = renderRoot.querySelector(`.message-item[data-message-id="${escapeCssAttributeValue(id)}"]`);
+                const el = live || (batchOwned.has(snapshot) ? snapshot : null);
+                if (!el) continue;
+                seen.add(id);
+                mounted.push(el);
+                fragment.appendChild(el);
+            }
+            let before = context.prependHistory ? renderRoot.firstChild : null;
+            while (before === renderRoot._vcpHistoryPhase?.spacer
+                || before?.classList?.contains('topic-timestamp-bubble')) before = before.nextSibling;
+            renderRoot.insertBefore(fragment, before);
+            if (context.prependHistory && renderRoot._vcpHistoryPhase?.active) {
+                mainRendererReferences.uiHelper.scrollToBottom({ immediate: true });
+            }
+            for (const el of mounted) batchOwned.delete(el);
+            mainRendererReferences.messageCommands.syncNextUiEmptyStateWithMessages?.();
+            if (!context.prependHistory) await context.onFirstBatchMounted?.();
+            if (!isRenderSessionActive(renderSessionId)) return;
+            await Promise.all(mounted.map(el => processDeferredMessageElement(el, renderSessionId, context)));
+            if (scrollToBottom && isRenderSessionActive(renderSessionId)) mainRendererReferences.uiHelper.scrollToBottom();
+            return mounted;
+        }, { timeout: 1000 });
+    } finally {
+        // Includes worker failures, losing snapshots and revoked frame/idle tasks.
+        for (const el of batchOwned) cleanupMessageDomResources(el);
+        batchOwned.clear();
+    }
 }
 
 /**
@@ -3942,70 +5121,93 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
  */
 async function renderOlderMessagesInBatches(olderMessages, batchSize, batchDelay, renderSessionId = null, renderContext = {}) {
     renderSessionId ||= getActiveRenderSessionId(renderContext.root || mainRendererReferences.chatMessagesDiv);
-    const totalBatches = Math.ceil(olderMessages.length / batchSize);
+    const initialSignal = renderContext.initialCacheSignal;
+    let warmMode = Boolean(
+        initialSignal && initialSignal.hits > 0 && initialSignal.misses === 0 && initialSignal.skips === 0
+    );
+    const safeBatchSize = Math.max(1, Number(batchSize) || 10);
+    const baseWarmBatchSize = batchDelay > 0 ? Math.max(safeBatchSize * 6, 72) : safeBatchSize;
+    const preEvictMap = new Map();
+    const batchRenderRoot = renderContext.root || mainRendererReferences.chatMessagesDiv;
+    refreshCachedScrollbarMetrics(batchRenderRoot);
+    const totalHistoryCount = (Array.isArray(renderContext.latestMessages) ? renderContext.latestMessages.length : 0) + olderMessages.length;
+    const expectedWidth = renderContext.expectedShellWidth || resolveExpectedOverflowShellWidth(batchRenderRoot, totalHistoryCount);
+    const liveWidth = batchRenderRoot?.clientWidth || cachedShellWidth || 0;
+    if (offscreenWindow && (expectedWidth > 0 || liveWidth > 0)) {
+        let distanceBelow = 0;
+        const latestList = Array.isArray(renderContext.latestMessages) ? renderContext.latestMessages : [];
+        for (const latestMsg of latestList) {
+            const knownLatest = latestMsg?.id ? knownMessageHeights.get(latestMsg.id) : null;
+            distanceBelow += (knownLatest && matchesShellWidth(knownLatest.width, expectedWidth, liveWidth))
+                ? knownLatest.shellHeight
+                : 180;
+        }
+        for (let i = olderMessages.length - 1; i >= 0; i--) {
+            const msg = olderMessages[i];
+            const known = msg?.id ? knownMessageHeights.get(msg.id) : null;
+            const widthMatches = Boolean(known && matchesShellWidth(known.width, expectedWidth, liveWidth));
+            if (distanceBelow > 3200
+                && widthMatches
+                && known.evictable === true
+                && known.shellHeight > 0
+                && known.contentHeight > 0
+                && typeof known.previewText === 'string'
+                && !msg.isThinking
+                && !streamManager.isMessageActive?.(msg.id)
+                && known.signature === computeMessageSourceSignature(msg)) {
+                preEvictMap.set(msg.id, known);
+            }
+            distanceBelow += widthMatches ? known.shellHeight : 180;
+        }
+    }
+    const warmBatchSize = (batchDelay > 0 && preEvictMap.size > 0 && preEvictMap.size >= olderMessages.length * 0.5)
+        ? Math.max(baseWarmBatchSize, 160)
+        : baseWarmBatchSize;
+    let cursor = olderMessages.length;
 
-    for (let i = totalBatches - 1; i >= 0; i--) {
+    while (cursor > 0) {
         if (!isRenderSessionActive(renderSessionId)) return;
 
-        const startIndex = i * batchSize;
-        const endIndex = Math.min(startIndex + batchSize, olderMessages.length);
-        const batch = olderMessages.slice(startIndex, endIndex);
+        const step = warmMode ? warmBatchSize : safeBatchSize;
+        const startIndex = Math.max(0, cursor - step);
+        const batch = olderMessages.slice(startIndex, cursor);
+        cursor = startIndex;
 
-        // 创建批次 fragment
-        const renderRoot = renderContext.root || mainRendererReferences.chatMessagesDiv;
-        const batchFragment = renderRoot.ownerDocument.createDocumentFragment();
-        const elementsForProcessing = [];
-
-        for (const msg of batch) {
-            if (!isRenderSessionActive(renderSessionId)) return;
-
-            const messageElement = await renderMessage(msg, true, false, renderSessionId, renderContext);
-            if (messageElement) {
-                batchFragment.appendChild(messageElement);
-                elementsForProcessing.push(messageElement);
+        const hitsBefore = renderHtmlCacheStats.hits;
+        const missesBefore = renderHtmlCacheStats.misses;
+        const skipsBefore = renderHtmlCacheStats.skips;
+        let preEvictedInBatch = 0;
+        if (preEvictMap.size > 0) {
+            for (const msg of batch) {
+                if (preEvictMap.has(msg?.id)) preEvictedInBatch++;
             }
         }
 
-        // 🟢 owner-managed idle work，当前 root revoke/dispose 时会被取消。
-        await renderTaskOwner.idle(renderRoot, async () => {
-                if (!isRenderSessionActive(renderSessionId)) return;
-
-                // idle 等待期间流式恢复可能已建立同 ID 节点。用实时节点替换
-                // fragment 中的快照槽位，使节点随该批次进入准确的历史位置。
-                elementsForProcessing.forEach((el, index) => {
-                    const messageId = el.dataset?.messageId;
-                    if (!messageId) return;
-                    const mounted = renderRoot.querySelector(`.message-item[data-message-id="${messageId}"]`);
-                    if (mounted && mounted !== el) {
-                        cleanupMessageDomResources(el);
-                        el.replaceWith(mounted);
-                        elementsForProcessing[index] = mounted;
-                    }
-                });
-
-                let insertPoint = renderRoot.firstChild;
-                while (insertPoint?.classList?.contains('topic-timestamp-bubble')) {
-                    insertPoint = insertPoint.nextSibling;
-                }
-
-                if (insertPoint) {
-                    renderRoot.insertBefore(batchFragment, insertPoint);
-                } else {
-                    renderRoot.appendChild(batchFragment);
-                }
-                mainRendererReferences.messageCommands.syncNextUiEmptyStateWithMessages?.();
-
-                await Promise.all(elementsForProcessing.map(el => processDeferredMessageElement(el, renderSessionId, {
-                    ...renderContext,
-                    deferHeavy: true
-                })));
-        }, { timeout: 1000 });
+        const renderRoot = renderContext.root || mainRendererReferences.chatMessagesDiv;
+        await renderMessageBatch(batch, false, renderSessionId, {
+            ...renderContext,
+            preEvictMap,
+            prependHistory: true,
+            deferHeavy: true,
+            warmBatch: warmMode,
+        });
 
         if (!isRenderSessionActive(renderSessionId)) return;
 
-        // 动态调整延迟：如果批次小，减少延迟
-        if (i > 0 && batchDelay > 0) {
-            const actualDelay = batch.length < batchSize / 2 ? batchDelay / 2 : batchDelay;
+        const batchHits = renderHtmlCacheStats.hits - hitsBefore;
+        const batchMisses = renderHtmlCacheStats.misses - missesBefore;
+        const batchSkips = renderHtmlCacheStats.skips - skipsBefore;
+        const batchFullyCached = (batchHits + preEvictedInBatch) > 0 && batchMisses === 0 && batchSkips === 0;
+
+        if (batchMisses > 0 || batchSkips > 0) {
+            warmMode = false;
+        } else if (batchFullyCached) {
+            warmMode = true;
+        }
+
+        // 冷渲染维持温和退避；已命中模板缓存的批次元数据就绪，仅靠动画帧让出绘制窗口即可，不再空等 80ms。
+        if (cursor > 0 && batchDelay > 0 && !batchFullyCached) {
+            const actualDelay = batch.length < safeBatchSize / 2 ? batchDelay / 2 : batchDelay;
             const ownerWindow = renderRoot.ownerDocument?.defaultView;
             if (typeof ownerWindow?.setTimeout !== 'function') return;
             await new Promise(resolve => ownerWindow.setTimeout(resolve, actualDelay));
@@ -4018,60 +5220,15 @@ async function renderOlderMessagesInBatches(olderMessages, batchSize, batchDelay
  * @param {Array<Message>} history 聊天历史
  */
 async function renderHistoryLegacy(history, renderSessionId = null, renderContext = {}) {
-    renderSessionId ||= getActiveRenderSessionId(renderContext.root || mainRendererReferences.chatMessagesDiv);
-    if (!isRenderSessionActive(renderSessionId)) return;
-
-    const renderRoot = renderContext.root || mainRendererReferences.chatMessagesDiv;
-    const fragment = renderRoot.ownerDocument.createDocumentFragment();
-    const allMessageElements = [];
-
-    // Phase 1: Create all message elements in memory without appending to DOM
-    for (const msg of history) {
-        if (!isRenderSessionActive(renderSessionId)) return;
-
-        const messageElement = await renderMessage(msg, true, false, renderSessionId, renderContext);
-        if (messageElement) {
-            allMessageElements.push(messageElement);
-        }
-    }
-
-    if (!isRenderSessionActive(renderSessionId)) return;
-
-    // Phase 2: Append all created elements at once using a DocumentFragment
-    allMessageElements.forEach(el => fragment.appendChild(el));
-
-    return renderTaskOwner.animationFrame(renderRoot, async () => {
-            if (!isRenderSessionActive(renderSessionId)) return;
-
-            // 构建 fragment 后到本帧挂载前，活动流补建可能已经恢复同 ID 节点。
-            // 将实时节点移入对应快照槽位，避免它停留在历史队列顶部。
-            allMessageElements.forEach((el, index) => {
-                const messageId = el.dataset?.messageId;
-                if (!messageId) return;
-                const mounted = renderRoot.querySelector(`.message-item[data-message-id="${messageId}"]`);
-                if (mounted && mounted !== el) {
-                    cleanupMessageDomResources(el);
-                    el.replaceWith(mounted);
-                    allMessageElements[index] = mounted;
-                }
-            });
-
-            // Step 1: Append all elements to the DOM.
-            renderRoot.appendChild(fragment);
-                mainRendererReferences.messageCommands.syncNextUiEmptyStateWithMessages?.();
-
-            await renderContext.onFirstBatchMounted?.();
-            if (!isRenderSessionActive(renderSessionId)) return;
-            await Promise.all(allMessageElements.map(el => processDeferredMessageElement(el, renderSessionId, renderContext)));
-
-            if (isRenderSessionActive(renderSessionId)) {
-                mainRendererReferences.uiHelper.scrollToBottom();
-            }
-            return allMessageElements;
-    });
+    return renderMessageBatch(history, true, renderSessionId, renderContext);
 }
 
 function refreshLayoutDependentState() {
+    knownMessageHeights.clear();
+    cachedShellWidth = 0;
+    cachedOverflowShellWidth = 0;
+    cachedScrollbarWidth = 0;
+    cachedVerticalChrome = null;
     offscreenWindow?.invalidateLayout();
     const chatMessagesDiv = mainRendererReferences.chatMessagesDiv;
     if (!chatMessagesDiv) return;
@@ -4116,6 +5273,17 @@ const messageRenderer = {
     disposeRootResources,
     createDomRenderer: (root = mainRendererReferences.chatMessagesDiv) => createChatDomRenderer({ root, renderer: messageRenderer }),
     restoreOffscreenMessages: () => offscreenWindow?.restoreAll(),
+    // UTTU: 导出图片前恢复并锁住这几条消息的完整 DOM（离屏回收会清空正文），再补跑延后的重渲染（公式、图表）。
+    holdMessagesForCapture: async (items) => {
+        const release = offscreenWindow ? await offscreenWindow.hold(items) : () => {};
+        try {
+            await Promise.all(items.map(item => item?._vcp_activateHeavy?.()));
+        } catch (error) {
+            release();
+            throw error;
+        }
+        return release;
+    },
     getOffscreenStats: () => offscreenWindow?.getStats() || null,
     getRenderWorkerStats: () => renderWorkerClient?.getStats() || null,
     getLazyToolStats: () => ({ entries: lazyToolContents.size }),

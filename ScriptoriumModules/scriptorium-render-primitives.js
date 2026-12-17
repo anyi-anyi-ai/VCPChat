@@ -419,6 +419,19 @@ ${markdownBaseCss('.vdoc-runtime')}
             return root;
         }
 
+        function restoreRuntimeResources(root) {
+            const restoreHtml = context.resourceResolver?.()?.restoreHtml;
+            if (!restoreHtml || !root?.querySelectorAll) return root;
+            const nodes = [root, ...root.querySelectorAll('[src],[href],[poster],[xlink\\:href]')];
+            nodes.forEach(node => {
+                for (const attribute of ['src', 'href', 'poster', 'xlink:href']) {
+                    const value = node.getAttribute(attribute);
+                    if (value) node.setAttribute(attribute, restoreHtml(value));
+                }
+            });
+            return root;
+        }
+
         function renderMath(root) {
             root?.querySelectorAll?.('[data-vdoc-math]').forEach((node) => {
                 const latex = decodeMathSource(node);
@@ -507,6 +520,9 @@ ${markdownBaseCss('.vdoc-runtime')}
         function updateZoomLayout(root, zoom = 100) {
             if (!root) return;
             const scale = Math.max(50, Math.min(200, Number(zoom) || 100)) / 100;
+            root.querySelectorAll('.vdoc-flow-runtime').forEach((runtime) => {
+                runtime.style.setProperty('--vdoc-zoom', String(scale));
+            });
             root.querySelectorAll('.vdoc-page').forEach((page) => {
                 const baseHeight = page.offsetHeight;
                 page.style.setProperty(
@@ -545,6 +561,7 @@ ${markdownBaseCss('.vdoc-runtime')}
             createRuntime,
             decodeMathSource,
             restoreMathSemantics,
+            restoreRuntimeResources,
             renderMath,
             decodeMermaidSource,
             renderMermaid,

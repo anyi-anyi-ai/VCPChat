@@ -35,6 +35,7 @@ async function closeService(state) {
     if (state.inFlightReads && state.inFlightReads.size) {
         await Promise.allSettled([...state.inFlightReads]);
     }
+    state.indexer?.clearDelegate?.();
     if (state.store) {
         await state.store.close();
         state.store = null;
@@ -49,8 +50,21 @@ async function closeService(state) {
 
 async function dispose(state) {
     if (!state) return;
-    await closeService(state);
-    await state.indexer.stop();
+    // closeService 可能在原生存储子进程已退出时抛 CONNECTION_LOST。
+    // 无论成败都必须把 AST 索引子进程收回，否则 Node 事件循环无法收尾，
+    // 整份测试文件会被文件级超时 SIGKILL。
+    let closeError = null;
+    try {
+        await closeService(state);
+    } catch (error) {
+        closeError = error;
+    }
+    try {
+        await state.indexer.stop();
+    } catch (stopError) {
+        if (!closeError) closeError = stopError;
+    }
+    if (closeError) throw closeError;
 }
 
 function initialize(options = {}) {
@@ -61,6 +75,13 @@ function initialize(options = {}) {
         || process.env.PF_SERVICE_BINARY || resolveDefaultBinaryPath();
     const state = {
         initialized: true,
+        bashEnabled: A.bool(config.BASH_ENABLED, false),
+        bashExecutable: config.BASH_EXECUTABLE,
+        lanes: new Map(),
+        queries: new Set(),
+        controllers: new Set(),
+        inFlightReads: new Set(),
+        queryConcurrency: Number(config.QUERY_MAX_CONCURRENCY ?? 4),
         logger,
         dbPath: path.resolve(config.PROJECTFORGE_DB_PATH || options.dbPath || defaultDatabasePath()),
         binaryPath,
@@ -69,11 +90,18 @@ function initialize(options = {}) {
             workspaceService: options.services?.workspaceService || options.workspaceService || null,
             extraAllowed: String(config.ALLOWED_DIRECTORIES || '').split(','),
         }),
+        hasCustomIndexerBinary: Boolean(
+            options.indexerBinaryPath
+            && path.resolve(options.indexerBinaryPath) !== path.resolve(binaryPath)
+            && !options.serviceClientFactory
+        ),
         indexer: new IndexerClient({
             logger,
             binaryPath: options.indexerBinaryPath || binaryPath,
             disabled: !A.bool(config.AST_INDEX_ENABLED, true),
+            spawnProcess: options.indexerSpawnProcess,
         }),
+        serviceClientFactory: typeof options.serviceClientFactory === 'function' ? options.serviceClientFactory : null,
         maxEditSize: Number(config.MAX_EDIT_FILE_SIZE) || 5 * 1024 * 1024,
         readMaxFiles: Number(config.READ_MAX_FILES) || 20,
         readMaxBytes: Number(config.READ_MAX_TOTAL_BYTES) || 30 * 1024 * 1024,
@@ -85,6 +113,8 @@ function initialize(options = {}) {
     };
     // No database is opened here. Startup happens on the first awaited call,
     // after all requests and shutdown of the previous instance have settled.
+    if (!Number.isSafeInteger(state.queryConcurrency) || state.queryConcurrency < 1) throw new Error('QUERY_MAX_CONCURRENCY must be a positive integer');
+    stopActive(previous);
     state.previousClosed = enqueue(() => dispose(previous));
     runtime = state;
     return state;
@@ -114,24 +144,164 @@ async function ready(state) {
             validationTimeoutMs: 20000,
         }), { flag: 'wx' });
     }
+    const customClient = state.serviceClientFactory
+        ? state.serviceClientFactory({ dbPath: state.dbPath, configPath: state.configPath, binaryPath: state.binaryPath })
+        : undefined;
     state.store = new RustProjectStore({
         dbPath: state.dbPath,
         configPath: state.configPath,
         binaryPath: state.binaryPath,
+        ...(customClient ? { client: customClient } : {}),
     });
     state.client = state.store.client;
     await state.store.start();
     const info = await state.store.info();
     if (info.serviceSchemaVersion !== 5) throw new Error('ProjectForge requires the schema 5 native service binary; rebuild before enabling it.');
+    if (!state.indexer.disabled && !state.hasCustomIndexerBinary && Array.isArray(state.client?.capabilities) && state.client.capabilities.includes('unifiedIndex')) {
+        await state.indexer.setDelegate((method, params, timeoutMs) => {
+            const client = state.store?.client || state.client;
+            if (!client) return Promise.reject(new Error('ProjectForge service client unavailable'));
+            return client.request(method, params, { timeoutMs });
+        }, { capabilities: state.client.capabilities });
+    } else {
+        state.indexer.clearDelegate();
+    }
     state.facade = createNativeService(state);
     state.facade.runtime.events.on('changed', payload => events.emit('changed', payload));
     state.rootsKey = rootsKey;
     return state.facade;
 }
 
+function projectLane(state, id, work) {
+    const next = (state.lanes.get(id) || Promise.resolve()).then(work);
+    const tail = next.then(() => {}, () => {});
+    state.lanes.set(id, tail);
+    tail.then(() => { if (state.lanes.get(id) === tail) state.lanes.delete(id); });
+    return next;
+}
+
+function stopActive(state) {
+    if (state) for (const controller of state.controllers) controller.abort();
+}
+
+function isAbortSignalLike(signal) {
+    return Boolean(
+        signal
+        && typeof signal === 'object'
+        && typeof signal.addEventListener === 'function'
+        && typeof signal.removeEventListener === 'function'
+    );
+}
+
+function makeAbortError(reason) {
+    if (reason instanceof Error) return reason;
+    const err = new Error(typeof reason === 'string' && reason.trim() ? reason.trim() : 'ProjectForge tool call cancelled');
+    err.name = 'AbortError';
+    err.code = 'ABORT_ERR';
+    return err;
+}
+
+function linkAbortSignal(externalSignal) {
+    const controller = new AbortController();
+    if (!isAbortSignalLike(externalSignal)) {
+        return { controller, unlink: () => {} };
+    }
+    const forward = () => {
+        if (!controller.signal.aborted) controller.abort(externalSignal.reason);
+    };
+    if (externalSignal.aborted) {
+        forward();
+        return { controller, unlink: () => {} };
+    }
+    externalSignal.addEventListener('abort', forward, { once: true });
+    return {
+        controller,
+        unlink: () => {
+            try { externalSignal.removeEventListener('abort', forward); } catch {}
+        },
+    };
+}
+
+function waitForQuerySlot(state, externalSignal) {
+    if (state.queries.size < state.queryConcurrency) return Promise.resolve();
+    if (isAbortSignalLike(externalSignal)) {
+        if (externalSignal.aborted) return Promise.reject(makeAbortError(externalSignal.reason));
+        return new Promise((resolve, reject) => {
+            const onAbort = () => reject(makeAbortError(externalSignal.reason));
+            externalSignal.addEventListener('abort', onAbort, { once: true });
+            Promise.race(state.queries).then(
+                () => {
+                    externalSignal.removeEventListener('abort', onAbort);
+                    resolve();
+                },
+                (err) => {
+                    externalSignal.removeEventListener('abort', onAbort);
+                    reject(err);
+                }
+            );
+        });
+    }
+    return Promise.race(state.queries);
+}
+
+const detachedReads = new Set(['query', 'readcode', 'outline', 'findsymbol', 'trace', 'references']);
+const cancellableLaneCommands = new Set(['bash', 'evalsymbol']);
 function processToolCall(args = {}, executionContext = {}) {
     const state = ensureRuntime();
-    return enqueue(async () => (await ready(state)).processToolCall(args, executionContext));
+    const fields = A.lowerKeys(args);
+    const command = A.str(fields, 'command', 'action').toLowerCase();
+    const externalSignal = isAbortSignalLike(executionContext?.signal) ? executionContext.signal : null;
+    if (externalSignal?.aborted) {
+        return Promise.reject(makeAbortError(externalSignal.reason));
+    }
+    const id = A.str(fields, 'projectId', 'project', 'id');
+    const admit = async () => {
+        if (externalSignal?.aborted) throw makeAbortError(externalSignal.reason);
+        if (runtime !== state) throw new Error('ProjectForge service closed');
+        const facade = await ready(state);
+        if (externalSignal?.aborted) throw makeAbortError(externalSignal.reason);
+        if (runtime !== state) throw new Error('ProjectForge service closed');
+        return facade;
+    };
+    if (!detachedReads.has(command) && !cancellableLaneCommands.has(command)) {
+        const run = () => enqueue(async () => (await admit()).processToolCall(args, executionContext, externalSignal || undefined));
+        return id ? projectLane(state, id, run) : run();
+    }
+    const run = async () => {
+        if (command === 'query') {
+            while (state.queries.size >= state.queryConcurrency) {
+                await waitForQuerySlot(state, externalSignal);
+            }
+        }
+        const result = enqueue(async () => {
+            const facade = await admit();
+            const { controller, unlink } = linkAbortSignal(externalSignal);
+            state.controllers.add(controller);
+            let task;
+            try {
+                task = Promise.resolve().then(() => facade.processToolCall(args, executionContext, controller.signal));
+            } catch (syncErr) {
+                state.controllers.delete(controller);
+                unlink();
+                throw syncErr;
+            }
+            const done = task.then(() => {}, () => {});
+            state.inFlightReads.add(done);
+            done.then(() => {
+                state.controllers.delete(controller);
+                state.inFlightReads.delete(done);
+                unlink();
+            });
+            return { task };
+        }).then(({task}) => task);
+        if (command === 'query') {
+            const done = result.then(() => {}, () => {});
+            state.queries.add(done);
+            done.then(() => state.queries.delete(done));
+        }
+        return result;
+    };
+    return cancellableLaneCommands.has(command) ? projectLane(state, id, run) : run();
 }
 
 const MUTATING_GUI = new Set(['revertFileChange', 'acceptProject', 'deleteProject']);
@@ -154,13 +324,21 @@ const gui = Object.fromEntries([
         settled.then(() => state.inFlightReads.delete(settled));
         return task;
     }
-    return enqueue(async () => (await ready(state)).gui[name](...args));
+    const run = () => enqueue(async () => {
+        if (runtime !== state) throw new Error('ProjectForge service closed');
+        return (await ready(state)).gui[name](...args);
+    });
+    return MUTATING_GUI.has(name) ? projectLane(state, name === 'revertFileChange' ? args[0]?.projectId : args[0], run) : run();
 }]));
 
 function cleanup() {
     const state = runtime;
     runtime = null;
+    stopActive(state);
     return enqueue(async () => {
+        try { require('./queryRunner').disposeWarmWorker?.(); } catch { /* optional */ }
+        try { require('./linkGraph').defaultGraphCache?.clear?.(); } catch { /* optional */ }
+        try { require('./writeImpact').clearWriteImpactCooldowns?.(); } catch { /* optional */ }
         await dispose(state);
         await ES.cleanup();
     });

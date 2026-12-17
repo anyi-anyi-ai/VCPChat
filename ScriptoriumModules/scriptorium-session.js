@@ -29,6 +29,7 @@
         }
 
         async function activateDocument(documentModel, metadata = {}) {
+            if (context.editorResolver?.()?.flush?.() === false) return false;
             const previousDocumentId = documentPort.status().documentId;
             documentPort.setActivity({
                 loading: true,
@@ -177,19 +178,25 @@
         }
 
         async function runAfterUnsavedDecision(message, action) {
-            if (!documentPort.status().dirty) return action();
+            if (!documentPort.status().dirty) return action('clean');
             const decision = await requestUnsavedDecision(message);
             if (decision === 'cancel') return false;
             if (decision === 'save' && !await save(false)) return false;
-            return action();
+            return action(decision);
         }
 
         async function open() {
             return runAfterUnsavedDecision(
                 '打开另一份文档前，可以保存当前修改，或舍弃这些修改。',
-                async () => {
+                async (decision) => {
                     try {
-                        return openResult(await persistencePort.chooseOpen());
+                        const opened = await openResult(await persistencePort.chooseOpen());
+                        if (decision === 'discard' && !opened
+                            && typeof window !== 'undefined'
+                            && window.ScriptoriumFileViews?.overlay?.()) {
+                            documentPort.clearDirty?.({ reason: 'overlay-discard' });
+                        }
+                        return opened;
                     } catch (error) {
                         notificationPort.show?.(
                             `打开失败：${error.message}`,
@@ -223,11 +230,17 @@
         async function openPath(filePath) {
             return runAfterUnsavedDecision(
                 '载入另一份文档前，可以保存当前修改。',
-                async () => {
+                async (decision) => {
                     try {
-                        return openResult(
+                        const opened = await openResult(
                             await persistencePort.readPath(filePath)
                         );
+                        if (decision === 'discard' && !opened
+                            && typeof window !== 'undefined'
+                            && window.ScriptoriumFileViews?.overlay?.()) {
+                            documentPort.clearDirty?.({ reason: 'overlay-discard' });
+                        }
+                        return opened;
                     } catch (error) {
                         notificationPort.show?.(
                             `载入失败：${error.message}`,
@@ -243,7 +256,7 @@
         async function save(saveAs = false) {
             const status = documentPort.status();
             if (!status.ready || status.saving) return false;
-            context.editorResolver?.()?.flush?.();
+            if (context.editorResolver?.()?.flush?.() === false) return false;
             // 渲染编辑器与源码编辑器均实时写入同一个文档模型。保存只需
             // 结束当前历史输入脉冲，不再从源码面板提交第二份草稿。
             context.historyPort.finalize();
@@ -349,10 +362,14 @@
             resolve(decision);
         }
 
-        async function showHome() {
+        async function showHome(options = {}) {
+            const refreshLibrary = options?.refreshLibrary !== false;
             return runAfterUnsavedDecision(
                 '回到首页前，可以保存当前修改，或舍弃这些修改。',
-                async () => {
+                async (decision) => {
+                    if (decision === 'discard') {
+                        documentPort.clearDirty?.({ reason: 'home-discard' });
+                    }
                     context.surfacePort?.setFocusMode?.(false, {
                         focusDock: false,
                     });
@@ -381,7 +398,7 @@
                     context.surfacePort?.refreshControls?.();
                     await Promise.all([
                         renderRecent(),
-                        context.libraryPort?.refresh?.(),
+                        refreshLibrary ? context.libraryPort?.refresh?.() : Promise.resolve(),
                     ]);
                     return true;
                 }
