@@ -22,6 +22,7 @@ function mountTopicList({ item, electronAPI }) {
     window.eval(fs.readFileSync(path.join(root, 'modules/shared/topicOrder.js'), 'utf8'));
     window.eval(source);
     const configUpdates = [];
+    const uiHelper = window.testUiHelper = {};
     window.topicListManager.init({
         elements: { topicListContainer: window.document.getElementById('tabContentTopics') },
         electronAPI,
@@ -30,7 +31,7 @@ function mountTopicList({ item, electronAPI }) {
             currentSelectedItemRef: { get: () => item },
             currentTopicIdRef: { get: () => null }
         },
-        uiHelper: {},
+        uiHelper,
         mainRendererFunctions: { updateCurrentItemConfig: config => configUpdates.push(config) },
         topicSelectionReadiness: { isReady: () => true, defer() {} }
     });
@@ -115,6 +116,23 @@ test('Enter searches at once and cancels the pending debounced reload', async ()
     dom.window.close();
 });
 
+test('Enter that confirms an input method candidate does not reload the topic list', async () => {
+    let configCalls = 0;
+    const { dom, window } = mountTopicList({
+        item: { id: 'agent-a', type: 'agent', name: 'Alice' },
+        electronAPI: {
+            getAgentConfig: async () => { configCalls++; return { topics: [] }; },
+            searchTopicsByContent: async () => ({ success: true, matchedTopicIds: [] })
+        }
+    });
+    const input = window.document.getElementById('topicSearchInput');
+    input.value = 'hua';
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 229, bubbles: true }));
+    await wait(0);
+    assert.equal(configCalls, 0);
+    window.topicListManager.dispose();
+    dom.window.close();
+});
 
 test('classification lifecycle freezes only the matching sidebar and reads it once at settlement', async t => {
     const item = { id: 'agent-a', type: 'agent', name: 'Alice' };
@@ -151,4 +169,49 @@ test('classification lifecycle freezes only the matching sidebar and reads it on
     await wait(0);
     assert.equal(list.querySelector('.topic-classification-card'), null);
     assert.deepEqual(reads, ['agent-a', 'agent-b', 'agent-a']);
+});
+
+test('确认删除话题后立即收起该行；没删成就放回并提示', async t => {
+    const item = { id: 'agent-a', type: 'agent', name: 'Alice' };
+    let topics = ['t1', 't2', 't3'].map((id, i) => ({ id, name: id, createdAt: i + 1 }));
+    let outcome;
+    const { dom, window, list } = mountTopicList({ item, electronAPI: {
+        getAgentConfig: async () => ({ id: 'agent-a', topics: structuredClone(topics) }),
+        deleteTopic: () => new Promise(resolve => { outcome = resolve; }),
+    } });
+    t.after(() => { window.topicListManager.dispose(); dom.window.close(); });
+    const notices = [];
+    window.testUiHelper.showConfirmDialog = async () => true;
+    window.testUiHelper.showToastNotification = message => notices.push(message);
+    const shown = async expected => {
+        const ids = () => [...list.querySelectorAll('.topic-item')].map(li => li.dataset.topicId).sort().join();
+        for (let i = 0; i < 100 && ids() !== expected; i++) await wait(10);
+        assert.equal(ids(), expected);
+    };
+    const remove = async id => {
+        outcome = null;
+        list.querySelector(`[data-topic-id="${id}"]`).dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        let option;
+        for (let i = 0; i < 100 && !option; i++) {
+            await wait(5);
+            option = [...window.document.querySelectorAll('.context-menu-item')].find(node => node.textContent.includes('删除此话题'));
+        }
+        option.click();
+        for (let i = 0; i < 100 && !outcome; i++) await wait(5);
+    };
+    await window.topicListManager.loadTopicList();
+    await shown('t1,t2,t3');
+    await remove('t2');
+    await shown('t1,t3');
+    await window.topicListManager.loadTopicList(); // 还没删完时重读列表也不会冒出来
+    await shown('t1,t3');
+    outcome({ success: false, error: '文件被占用' });
+    await shown('t1,t2,t3');
+    assert.match(notices.at(-1), /失败: 文件被占用/);
+
+    await remove('t2');
+    topics = topics.filter(topic => topic.id !== 't2');
+    outcome({ success: true, remainingTopics: topics });
+    await wait(50);
+    await shown('t1,t3');
 });

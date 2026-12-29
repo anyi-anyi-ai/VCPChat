@@ -7,7 +7,7 @@ function fixture(policy = {}, type = 'agent') {
     const calls = [];
     const scope = { itemType: type, itemId: 'nova', topicId: 'topic_target' };
     const deliver = createTopicSponsorDelivery({
-        admission: { submit: async request => { calls.push(request); return { success: true, queued: true }; } },
+        submission: { submit: async request => { calls.push(request); return { success: true, queued: true }; } },
         resolver: { resolve: async query => {
             if (query.topicId === '../bad') throw new Error('invalid');
             return { scope: query.topicId === 'source' ? { ...scope, topicId: 'source' } : scope, topic: { locked: false } };
@@ -58,7 +58,7 @@ test('unknown sender and invalid source reject before queue submission', async (
 test('sender_name accepts case-insensitive includes and persists canonical identity; sender_id stays exact', async () => {
     const submitted = [];
     const deliver = createTopicSponsorDelivery({
-        admission: { submit: async request => { submitted.push(request); return { success: true }; } },
+        submission: { submit: async request => { submitted.push(request); return { success: true }; } },
         resolver: { resolve: async () => ({ scope: {}, topic: {} }) },
         findAgent: async () => ({ id: 'agent_kerr', name: 'Geek Kerr' }),
     });
@@ -77,7 +77,7 @@ test('sender_name accepts case-insensitive includes and persists canonical ident
 test('ambiguous sender candidate names and IDs reach the caller without submission', async () => {
     const detail = 'Agent 名称匹配不唯一: 小克；候选：\\n- 猫娘小克（ID: cat_1）\\n- 小克测试版（ID: cat_2）';
     const deliver = createTopicSponsorDelivery({
-        admission: { submit: async () => assert.fail('ambiguous sender must not submit') },
+        submission: { submit: async () => assert.fail('ambiguous sender must not submit') },
         resolver: { resolve: async () => assert.fail('sender resolves first') },
         findAgent: async () => { throw new Error(detail); },
     });
@@ -99,7 +99,7 @@ for (const signature of [{ maid: 'Nova' }, { valet: 'Nova' }, { maid: 'Ker' }]) 
                 assert.equal(query.itemId, undefined, 'signature must not become target owner');
                 return { scope: destination, topic: {} };
             } },
-            admission: { submit: async request => {
+            submission: { submit: async request => {
                 assert.equal(request.scope.itemId, 'kerr');
                 assert.equal(request.message.agentId, 'nova');
                 return { success: true };
@@ -121,7 +121,7 @@ test('topic ID alone routes to groups regardless of legacy owner fields or signa
                 topic: {},
             };
         } },
-        admission: { submit: async request => {
+        submission: { submit: async request => {
             assert.equal(request.scope.itemType, 'group');
             assert.equal(request.scope.itemId, 'group_real');
             assert.equal(request.message.groupId, 'group_real');
@@ -144,7 +144,7 @@ test('ambiguous topic still rejects even when tracing signature names an owner',
             assert.equal(query.itemId, undefined);
             throw new Error('话题ID归属不唯一');
         } },
-        admission: { submit: async () => assert.fail('must not guess a destination') },
+        submission: { submit: async () => assert.fail('must not guess a destination') },
     });
     await assert.rejects(deliver({
         maid: 'Nova', sender_name: 'Nova', topic_id: 'shared', message: 'hello',
@@ -163,7 +163,7 @@ for (const itemType of ['agent', 'group']) {
                         assert.deepEqual(query, { topicId: scope.topicId });
                         return { scope, topic: { locked, unread } };
                     } },
-                    admission: { submit: async request => {
+                    submission: { submit: async request => {
                         submitted = true;
                         assert.deepEqual(request.scope, scope);
                         return { success: true, queued: true };
@@ -178,3 +178,78 @@ for (const itemType of ['agent', 'group']) {
         }
     }
 }
+
+test('virtual address: external reply, inbox, explicit acknowledgement and expiry on unregister', async () => {
+    const { control } = require('../modules/services/virtualTopics');
+    const { deliver, calls } = fixture();
+    const { topic_id } = control({command:'RegisterVirtualTopic',actor:'Coder'});
+    await deliver({source_topic_id:topic_id,topic_id:'topic_target',sender_name:'Coder',message:'hello'});
+    assert.equal(calls.length,1);
+    const receipt = await deliver({topic_id,source_topic_id:'source',sender_name:'Kerr',message:'reply'});
+    const read = () => control({command:'ReadInbox',topic_id}).messages;
+    assert.equal(read()[0].message,'reply');
+    assert.equal(read()[0].message_id,receipt.message_id);
+    control({command:'AckInbox',topic_id,message_id:receipt.message_id});
+    assert.deepEqual(read(),[]);
+    control({command:'UnregisterVirtualTopic',topic_id});
+    assert.throws(read);
+});
+
+test('isPluginIntent marks only single-chat reply-triggering deliveries', async () => {
+    const captured = [];
+    const run = async (scope, { dispatch = null, policyEnabled = true, sourceId = 'topic_src' } = {}) => {
+        const deliver = createTopicSponsorDelivery({
+            findAgent: async () => ({ id: 'nova', name: 'Nova' }),
+            resolver: { resolve: async () => ({ scope, topic: {} }) },
+            prepareDispatchTopic: dispatch ? async () => dispatch : undefined,
+            getPolicy: () => ({ enabled: policyEnabled }),
+            submission: {
+                getDispatchReceipt: () => null,
+                submit: async request => {
+                    captured.push(request);
+                    return { success: true };
+                },
+            },
+        });
+        await deliver({
+            maid: 'Nova',
+            sender_name: 'Nova',
+            ...(dispatch ? {} : { topic_id: scope.topicId }),
+            source_topic_id: sourceId,
+            mode: dispatch ? 'new_topic' : undefined,
+            target_agent: dispatch ? 'kerr' : undefined,
+            message: 'task body',
+        }, dispatch ? { requestId: 'dispatch-req-1' } : {});
+        return captured.at(-1);
+    };
+
+    const agentReply = await run({ itemType: 'agent', itemId: 'kerr', topicId: 'topic_kerr' });
+    assert.equal(agentReply.triggerPolicy, 'reply');
+    assert.equal(agentReply.message._metadata.isPluginIntent, true);
+
+    const agentSilent = await run({ itemType: 'agent', itemId: 'kerr', topicId: 'topic_kerr' }, { policyEnabled: false });
+    assert.equal(agentSilent.triggerPolicy, 'none');
+    assert.equal('isPluginIntent' in agentSilent.message._metadata, false);
+
+    const selfPost = await run({ itemType: 'agent', itemId: 'nova', topicId: 'topic_src' }, { sourceId: 'topic_src' });
+    assert.equal(selfPost.triggerPolicy, 'none');
+    assert.equal('isPluginIntent' in selfPost.message._metadata, false);
+
+    const groupReply = await run({ itemType: 'group', itemId: 'grp_1', topicId: 'topic_grp' });
+    assert.equal(groupReply.triggerPolicy, 'reply');
+    assert.equal('isPluginIntent' in groupReply.message._metadata, false);
+
+    const dispatchReply = await run(
+        { itemType: 'agent', itemId: 'kerr', topicId: 'topic_new' },
+        {
+            policyEnabled: false,
+            dispatch: {
+                scope: { itemType: 'agent', itemId: 'kerr', topicId: 'topic_new' },
+                topic: { id: 'topic_new', name: '派工测试' },
+                created: true,
+            },
+        }
+    );
+    assert.equal(dispatchReply.triggerPolicy, 'reply');
+    assert.equal(dispatchReply.message._metadata.isPluginIntent, true);
+});

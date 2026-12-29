@@ -13,6 +13,7 @@ const desktopMetrics = require('./desktopMetrics');
 const windowService = require('../services/windowService');
 const WINDOW_APP_IDS = require('../services/windowAppIds');
 const { PRELOAD_ROLES, resolveAppPreload } = require('../services/preloadPaths');
+const { resolvePreferredEnvTargetNameSync } = require('../../VCPDistributedServer/shared/envBootstrap');
 
 // --- 模块状态 ---
 let desktopWindow = null;
@@ -38,9 +39,11 @@ let vchatMusicWindow = null;
 let vchatThemesWindow = null;
 let vchatTaskWindow = null;
 let vchatPluginManagerWindow = null;
+let vchatHumanToolboxWindow = null;
 let vchatProjectForgeWindow = null;
 let vchatGameWindow = null;
 let vchatMijiaWindow = null;
+let vchatNewsWindow = null;
 
 // --- 收藏系统路径 - 使用项目根目录的 AppData ---
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
@@ -173,7 +176,7 @@ async function readVcpPluginEntry(entry, pluginsRoot) {
     const pluginDir = path.join(pluginsRoot, entry.name);
     const enabledManifestPath = path.join(pluginDir, 'plugin-manifest.json');
     const disabledManifestPath = path.join(pluginDir, 'plugin-manifest.json.block');
-    const envPath = path.join(pluginDir, 'config.env');
+    const envCandidates = ['config.env', 'config.env.example', '.env', '.env.example'];
 
     const enabledExists = await fs.pathExists(enabledManifestPath);
     const disabledExists = await fs.pathExists(disabledManifestPath);
@@ -181,7 +184,15 @@ async function readVcpPluginEntry(entry, pluginsRoot) {
 
     const manifestPath = enabledExists ? enabledManifestPath : disabledManifestPath;
     const enabled = enabledExists;
-    const envExists = await fs.pathExists(envPath);
+    let resolvedEnvPath = null;
+    for (const candidateName of envCandidates) {
+        const candidatePath = path.join(pluginDir, candidateName);
+        if (await fs.pathExists(candidatePath)) {
+            resolvedEnvPath = candidatePath;
+            break;
+        }
+    }
+    const envExists = resolvedEnvPath !== null;
 
     let manifest = {};
     let parseError = null;
@@ -196,9 +207,9 @@ async function readVcpPluginEntry(entry, pluginsRoot) {
     }
 
     let configEnvContent = '';
-    if (envExists) {
+    if (resolvedEnvPath) {
         try {
-            configEnvContent = await fs.readFile(envPath, 'utf-8');
+            configEnvContent = await fs.readFile(resolvedEnvPath, 'utf-8');
         } catch (error) {
             configEnvContent = '';
         }
@@ -521,6 +532,18 @@ function createOrFocusChildWindow(existingWindow, options) {
         win.show();
     });
 
+    win.on('maximize', () => {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send('window-maximized');
+        }
+    });
+
+    win.on('unmaximize', () => {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send('window-unmaximized');
+        }
+    });
+
     win.on('close', (evt) => {
         if (process.platform === 'darwin' && !app.isQuitting) {
             evt.preventDefault();
@@ -538,9 +561,11 @@ function createOrFocusChildWindow(existingWindow, options) {
         if (win === vchatThemesWindow) vchatThemesWindow = null;
         if (win === vchatTaskWindow) vchatTaskWindow = null;
         if (win === vchatPluginManagerWindow) vchatPluginManagerWindow = null;
+        if (win === vchatHumanToolboxWindow) vchatHumanToolboxWindow = null;
         if (win === vchatProjectForgeWindow) vchatProjectForgeWindow = null;
         if (win === vchatGameWindow) vchatGameWindow = null;
         if (win === vchatMijiaWindow) vchatMijiaWindow = null;
+        if (win === vchatNewsWindow) vchatNewsWindow = null;
     });
 
     console.log(`[DesktopHandlers] Created child window: ${options.title}`);
@@ -787,6 +812,26 @@ function registerManagedWindows() {
         },
     });
 
+    windowService.register(WINDOW_APP_IDS.HUMAN_TOOLBOX, {
+        owner: 'desktopHandlers',
+        getWindow: () => vchatHumanToolboxWindow || findWindowByUrl('VCPHumanToolBox/index.html'),
+        open: async () => {
+            const existingToolbox = findWindowByUrl('VCPHumanToolBox/index.html');
+            if (existingToolbox) {
+                if (!existingToolbox.isVisible()) existingToolbox.show();
+                existingToolbox.focus();
+                vchatHumanToolboxWindow = existingToolbox;
+                return existingToolbox;
+            }
+            vchatHumanToolboxWindow = createOrFocusChildWindow(vchatHumanToolboxWindow, {
+                width: 1280, height: 840, minWidth: 920, minHeight: 620,
+                title: 'VCP 人类工具箱',
+                htmlPath: path.join(app.getAppPath(), 'VCPHumanToolBox', 'index.html'),
+            });
+            return vchatHumanToolboxWindow;
+        },
+    });
+
     windowService.register(WINDOW_APP_IDS.PROJECT_FORGE, {
         owner: 'desktopHandlers',
         getWindow: () => vchatProjectForgeWindow || findWindowByUrl('projectforge.html'),
@@ -858,10 +903,15 @@ function resolveAppActionToAppId(appAction) {
             return WINDOW_APP_IDS.GAME;
         case 'open-mijia-window':
             return WINDOW_APP_IDS.MIJIA;
+        case 'open-news-window':
+            return WINDOW_APP_IDS.NEWS;
         case 'open-task-window':
             return WINDOW_APP_IDS.TASK;
         case 'open-plugin-manager-window':
             return WINDOW_APP_IDS.PLUGIN_MANAGER;
+        case 'launch-human-toolbox':
+        case 'open-human-toolbox-window':
+            return WINDOW_APP_IDS.HUMAN_TOOLBOX;
         case 'open-project-forge-window':
             return WINDOW_APP_IDS.PROJECT_FORGE;
         case 'open-scriptorium-window':
@@ -912,10 +962,6 @@ async function launchVchatApp(appAction) {
                 throw error;
             }
             return { success: true };
-        }
-
-        if (appAction === 'launch-human-toolbox') {
-            return await launchStandaloneElectronApp('VCPHumanToolBox', 'Human Toolbox');
         }
 
         if (appAction === 'launch-vchat-manager') {
@@ -1089,7 +1135,28 @@ function initialize(params) {
     LAYOUT_CONFIG_PATH = path.join(DESKTOP_DATA_DIR, 'layout.json');
     CATALOG_PATH = path.join(DESKTOP_WIDGETS_DIR, 'CATALOG.md');
     registerManagedWindows();
+    require('./humanToolboxHandlers').initialize({
+        app,
+        ipcMain,
+        projectRoot: PROJECT_ROOT,
+        appDataRoot,
+        getSettings: () => appSettingsManager?.getSettings?.(),
+        getToolboxWindow: () => vchatHumanToolboxWindow || findWindowByUrl('VCPHumanToolBox/index.html'),
+    });
     registerGameWindow();
+    windowService.register(WINDOW_APP_IDS.NEWS, {
+        owner: 'desktopHandlers',
+        getWindow: () => vchatNewsWindow,
+        open: async () => {
+            if (vchatNewsWindow && !vchatNewsWindow.isDestroyed() && vchatNewsWindow.isMinimized()) vchatNewsWindow.restore();
+            vchatNewsWindow = createOrFocusChildWindow(vchatNewsWindow, {
+                width: 800, height: 760, minWidth: 340, minHeight: 400,
+                title: '新闻 · VChat',
+                htmlPath: path.join(app.getAppPath(), 'Newsmodules', 'news.html'),
+            });
+            return vchatNewsWindow;
+        },
+    });
     require('./mijiaHandlers').initialize();
     windowService.register(WINDOW_APP_IDS.MIJIA, {
         owner: 'desktopHandlers',
@@ -1675,7 +1742,7 @@ function initialize(params) {
     });
 
     // 获取 VCP 后端凭据（供桌面 widget 的 vcpAPI 使用）：
-    ipcMain.handle('desktop-get-credentials', async () => {
+    async function readDesktopCredentials() {
         try {
             const settingsPath = path.join(PROJECT_ROOT, 'AppData', 'settings.json');
             const forumConfigPath = path.join(PROJECT_ROOT, 'AppData', 'UserData', 'forum.config.json');
@@ -1720,6 +1787,21 @@ function initialize(params) {
             console.error('[DesktopHandlers] Get credentials error:', err);
             return { success: false, error: err.message };
         }
+    }
+    ipcMain.handle('desktop-get-credentials', readDesktopCredentials);
+    const readNews = require('../services/newsFeed').createNewsFeed(app.getAppPath(), readDesktopCredentials);
+    ipcMain.handle('news:dailyhot', event => readNews(event));
+    ipcMain.handle('news:open-article', (event, raw) => {
+        if (!vchatNewsWindow || vchatNewsWindow.isDestroyed() || event.sender !== vchatNewsWindow.webContents ||
+            !event.senderFrame || event.senderFrame !== event.sender.mainFrame || typeof raw !== 'string') return false;
+        try {
+            const url = new URL(raw);
+            if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return false;
+            const target = ensureMainWindowVisible();
+            if (!target || target.webContents.isLoadingMainFrame()) return false;
+            target.webContents.send('news:article', url.href);
+            return true;
+        } catch { return false; }
     });
 
     ipcMain.removeHandler('desktop-save-widget-default-model');
@@ -2567,7 +2649,8 @@ function initialize(params) {
             if (getFeatureName(data.folderName)) return { success: false, error: '应用功能模块没有 config.env' };
             const pluginDir = getPluginManagerPluginDir(data.folderName);
             await fs.ensureDir(pluginDir);
-            const envPath = path.join(pluginDir, 'config.env');
+            const targetEnvName = resolvePreferredEnvTargetNameSync(pluginDir);
+            const envPath = path.join(pluginDir, targetEnvName);
             await fs.writeFile(envPath, String(data.content ?? ''), 'utf-8');
             return { success: true, path: envPath };
         } catch (err) {
@@ -2736,6 +2819,7 @@ async function openDesktopWindow() {
     // 生产环境保持正常，不自动弹出 DevTools
 
     const desktopUrl = `file://${path.join(app.getAppPath(), 'Desktopmodules', 'desktop.html')}?currentThemeMode=${encodeURIComponent(currentThemeMode)}`;
+    require('../services/desktopVisibility').attach(desktopWindow, app);
     desktopWindow.loadURL(desktopUrl);
     windowService.attachWindow(WINDOW_APP_IDS.DESKTOP, desktopWindow);
     desktopWindow.setMenu(null);

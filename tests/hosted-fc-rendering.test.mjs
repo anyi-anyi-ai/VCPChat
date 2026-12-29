@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { JSDOM } from 'jsdom';
 import { createRequire } from 'node:module';
 import { createHostedToolCallCard, renderHostedAssistantSegments } from '../modules/renderer/hostedToolCallRendering.js';
 import { createContentProcessor } from '../modules/renderer/contentProcessor.js';
 
-const { marked } = createRequire(import.meta.url)('marked');
+const npmMarked = createRequire(import.meta.url)('marked');
+const { marked } = npmMarked;
+const vendorMarkedSource = readFileSync(new URL('../vendor/marked.min.js', import.meta.url), 'utf8');
 const katexSource = readFileSync(new URL('../vendor/katex.min.js', import.meta.url), 'utf8');
 const autoSource = readFileSync(new URL('../vendor/auto-render.min.js', import.meta.url), 'utf8');
 const args = JSON.stringify({ tool_name: '<em>Lookup</em>', query: '<img src="test">\nnext line\\n', limit: 2 });
@@ -63,9 +66,9 @@ test('native DailyNote uses the shared card in live and reopened mixed batches',
     const { document } = window;
     window.marked = marked;
     const calls = [
-        diary('note', { command: 'create', valet: 'Kerr', Date: '2026-11-26', fileName: '<b>今晚</b>', folder: 'Kerr的知识', Content: '**第一段**\n\n第二段\\n保留\n\n<script>throw 0</script>', Tag: 'FC, 日记' }),
+        diary('note', { command: 'create', valet: 'Kerr', Date: '2026-11-26', fileName: '<b>今晚</b>', folder: 'Kerr的知识', Content: '**第一段**\n同段下一行\n\n第二段\\n保留\n\n<script>throw 0</script>', Tag: 'FC, 日记' }),
         call('lookup'),
-        diary('edit', { command: 'update', maid: 'Nova', target: '旧 **内容**', replace: '新内容' }),
+        diary('edit', { command: 'update', maid: 'Nova', target: '旧 **内容**\r\n旧下一行', replace: '新内容\n新下一行' }),
     ];
     const original = JSON.stringify(calls);
     const live = createHostedToolCallCard(document, calls);
@@ -79,13 +82,16 @@ test('native DailyNote uses the shared card in live and reopened mixed batches',
     assert.equal(note.querySelector('.diary-date').textContent, '2026-11-26');
     assert.equal(note.querySelector('.diary-folder-name').textContent, 'Kerr的知识');
     assert.equal(note.querySelector('.diary-content strong').textContent, '第一段');
+    assert.equal(note.querySelector('.diary-content > p').innerHTML, '<strong>第一段</strong><br>同段下一行');
+    assert.equal(note.querySelectorAll('.diary-content br').length, 1);
     assert.ok(note.querySelector('.diary-content').textContent.includes('第二段\\n保留'));
     assert.match(note.querySelector('.diary-content').textContent, /Tag:FC, 日记/);
     assert.equal(note.querySelector('script'), null);
     assert.ok(lookup.matches('.vcp-tool-use-bubble'));
     assert.ok(edit.matches('[data-vcp-block-type="maid-diary-update"]'));
     assert.equal(edit.querySelector('.diary-update-before strong').textContent, '内容');
-    assert.equal(edit.querySelector('.diary-update-after .diary-update-content').textContent.trim(), '新内容');
+    assert.equal(edit.querySelector('.diary-update-before p').innerHTML, '旧 <strong>内容</strong><br>旧下一行');
+    assert.equal(edit.querySelector('.diary-update-after p').innerHTML, '新内容<br>新下一行');
     assert.equal(JSON.stringify(calls), original);
 });
 
@@ -122,6 +128,50 @@ test('native DailyNote protects multiline LaTeX cases and inline formulas throug
     assert.deepEqual(inlineFormulas, ['[0.78, 1.25]', '(a, b)', 'a<b']);
     assert.match(note.textContent, /后文本完整/);
     assert.equal(note.querySelector('script'), null);
+});
+
+test('native DailyNote keeps single tildes literal and preserves breaks without mutating global marked', t => {
+    const vendorRealm = vm.createContext({});
+    vm.runInContext(vendorMarkedSource, vendorRealm);
+    const sample = '把 6,000~8,000 行大文件按职责拆成 300~600 行，~~真删除~~保留\n第二行，见 [链接](https://example.com/a~b?q=~x~)。';
+    for (const [name, markedNamespace] of [['npm', npmMarked], ['vendor', vendorRealm.marked]]) {
+        const dom = new JSDOM();
+        t.after(() => dom.window.close());
+        const { window } = dom;
+        window.marked = markedNamespace;
+        const batch = createHostedToolCallCard(window.document, [
+            diary(`${name}-create`, { command: 'create', maid: 'Nova', Date: '2026-12-22', folder: 'Nova的知识', Content: sample, Tag: '波浪号' }),
+            diary(`${name}-update`, { command: 'update', maid: 'Nova', target: sample, replace: '6,000~8,000 改完' }),
+        ]);
+        const note = batch.querySelector('.maid-diary-bubble .diary-content');
+        assert.ok(note, `${name} create card`);
+        assert.equal(note.querySelector('del')?.textContent, '真删除', `${name} double tilde`);
+        assert.ok(note.querySelector('br'), `${name} breaks preserved`);
+        assert.ok(note.textContent.includes('6,000~8,000 行大文件按职责拆成 300~600 行'), `${name} literal ranges`);
+        assert.equal(note.querySelector('a')?.getAttribute('href'), 'https://example.com/a~b?q=~x~', `${name} link with tildes`);
+        const before = batch.querySelector('.diary-update-before');
+        assert.equal(before.querySelector('del')?.textContent, '真删除', `${name} update double tilde`);
+        assert.ok(before.querySelector('br'), `${name} update breaks preserved`);
+        assert.ok(before.textContent.includes('6,000~8,000 行大文件按职责拆成 300~600 行'), `${name} update literal ranges`);
+        assert.match(markedNamespace.parse('~a~ ~b~'), /<del>/, `${name} global marked stays unmutated`);
+    }
+});
+
+test('native DailyNote falls back cleanly when marked lacks Marked constructor or throws', t => {
+    const dom = new JSDOM();
+    t.after(() => dom.window.close());
+    const { window } = dom;
+    window.marked = { parse: text => `<p>mock:${text}</p>` };
+    const fallbackCard = createHostedToolCallCard(window.document, [
+        diary('no-ctor', { command: 'create', maid: 'Nova', Content: '6,000~8,000' }),
+    ]);
+    assert.ok(fallbackCard.querySelector('.diary-content').textContent.includes('mock:6,000~8,000'));
+
+    window.marked = { Marked: function Broken() { throw new Error('boom'); } };
+    const errorCard = createHostedToolCallCard(window.document, [
+        diary('broken-ctor', { command: 'create', maid: 'Nova', Content: '6,000~8,000\n第二行' }),
+    ]);
+    assert.ok(errorCard.querySelector('.diary-content').innerHTML.includes('6,000~8,000<br>第二行'));
 });
 
 test('unsupported DailyNote operations and malformed or external calls stay generic', t => {
@@ -167,4 +217,19 @@ test('textarea tail edit preserves FC order and sealed replay across mixed line 
             ['a', 'a-result', 'b', 'b-result', 'c', 'c-result', ...(tail ? [tail] : [])]);
     }
     assert.equal(flat(edit([{ content: 'x\r' }, { content: '\ny' }], 'x\ny')), 'x\ny');
+});
+
+test('FC preview renders split escapes as inert text; history retains the unfinished raw suffix', async () => {
+    const { createDraftView } = await import('../modules/renderer/fcDraft.js');
+    const { window } = new JSDOM('');
+    const view = createDraftView(window.document);
+    const raw = '{"code":"<img src=x>\\nhi\\u00';
+    for (const c of raw) view.append({ parts: [{ index: 0, arguments: c }] });
+    assert.equal(view.root.querySelector('img'), null);
+    assert.match(view.root.textContent, /x>\nhi/);
+    const segment = { tool_call_draft: [{ index: 0, arguments: raw }] };
+    window.document.body.innerHTML = renderHostedAssistantSegments([segment], String, window.document);
+    assert.equal(window.document.querySelector('img'), null);
+    assert.equal(window.document.querySelector('details pre').textContent, raw);
+    window.close();
 });

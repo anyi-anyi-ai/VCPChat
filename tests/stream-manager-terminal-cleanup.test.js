@@ -971,7 +971,8 @@ test('navigation during terminal history await releases runtime without writing 
         await entered.promise;
         visible = false;
         gate.resolve();
-        await terminal;
+        const model = await terminal;
+        assert.equal(model?.content, 'done', 'navigation must not veto the history commit');
         assert.equal(renders, 0);
         assert.deepEqual(normalizeDiagnostics(projection), emptyDiagnostics);
     } finally {

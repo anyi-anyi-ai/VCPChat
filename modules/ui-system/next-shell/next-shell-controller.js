@@ -165,6 +165,27 @@
         });
     }
 
+    function dismissNonModalFloatingOverlays() {
+        const floatingModals = [...document.querySelectorAll('.modal-floating-nonmodal.active')];
+        if (!floatingModals.length) return;
+        for (const modal of floatingModals) {
+            if (!modal.isConnected || !modal.classList.contains('active')) continue;
+            if (typeof modal._closeModal === 'function') {
+                modal._closeModal({ restoreFocus: false });
+                continue;
+            }
+            if (modal.id === 'tavernManagerModal' && typeof window.TavernManager?.closeManagerModal === 'function') {
+                window.TavernManager.closeManagerModal();
+                continue;
+            }
+            if (modal.id && typeof window.uiHelperFunctions?.closeModal === 'function') {
+                window.uiHelperFunctions.closeModal(modal.id);
+                continue;
+            }
+            modal.querySelector?.('.close-button, [data-action="close"], [data-tcr-action="close"]')?.click?.();
+        }
+    }
+
     function syncEmbeddedActivation() {
         const activeViewId = appTabHost.activeViewId;
         const activeView = appTabHost.views.get(activeViewId);
@@ -398,8 +419,7 @@
             const statusNode = container.querySelector('.next-ui-embedded-app-status');
             if (statusNode) statusNode.remove();
             if (appTabHost.activeViewId === viewId && !restoringTabs) {
-                syncEmbeddedBounds(view);
-                await embeddedAppController.activate(app.action);
+                syncEmbeddedActivation();
             }
         } catch (error) {
             console.error(`[NextUI] Failed to open embedded app ${app.id}:`, error);
@@ -691,11 +711,12 @@
             if (!target?.isConnected || isExcluded(target)) return;
             activeTarget = target;
             // Body portal does not inherit its anchor's stacking context.
-            // Lift only Tavern-owned hints; do not raise all tooltips above dialogs.
-            const tavern = target.closest('.tavern-popover');
-            if (tavern) {
-                const layer = Number.parseInt(window.getComputedStyle(tavern).zIndex, 10);
-                host.style.zIndex = String((Number.isFinite(layer) ? layer : 5000) + 1);
+            // Lift tooltip only when its anchor belongs to an elevated popover/modal/floating window.
+            const ownerLayer = target.closest('.tavern-popover, .modal-floating-nonmodal, .vcp-ui-modal-overlay, .modal.active');
+            if (ownerLayer) {
+                const layer = Number.parseInt(window.getComputedStyle(ownerLayer).zIndex, 10);
+                const fallbackLayer = ownerLayer.classList.contains('tavern-popover') ? 5000 : 1400;
+                host.style.zIndex = String((Number.isFinite(layer) ? layer : fallbackLayer) + 1);
             } else {
                 host.style.removeProperty('z-index');
             }
@@ -780,9 +801,19 @@
             isActive: () => {
                 const modal = document.getElementById('globalSettingsModal');
                 if (modal?.classList.contains('active') !== true) return false;
-                return !document.querySelector(
-                    '.vcp-ui-modal-overlay, wa-dialog[open], .confirm-dialog-overlay.visible, [data-vcp-modal-shell="true"], #filterRulesModal.active, #filterRuleEditorModal.active, #toolAutoApprovalRuleEditorModal.active'
-                );
+                // 设置搜索和改名自己处理 Esc，不能连整页一起关掉
+                if (modal.querySelector('.vcp-uiux-settings-search.is-open .vcp-uiux-settings-search-input:focus, .agent-name-wrapper.is-editing #userName:focus')) {
+                    return false;
+                }
+                if (document.querySelector(
+                    '.vcp-ui-modal-overlay, .vcp-uiux-modal-root, .vcp-uiux-primitive-menu:not([hidden]), .vcp-uiux-menu-portal:not([hidden]), .vcp-uiux-popup-select-card:not([hidden]), wa-dialog[open], .confirm-dialog-overlay.visible, [data-vcp-modal-shell="true"], #regexRuleModal.active, #avatarCropperModal.active, #modelSelectModal.active, #createGroupModal.active, #forwardMessageModal.active, #filterRuleEditorModal.active, #toolAutoApprovalRuleEditorModal.active'
+                )) {
+                    return false;
+                }
+                const globalZ = Number.parseInt(window.getComputedStyle(modal).zIndex || '0', 10) || 0;
+                const higherFloating = [...document.querySelectorAll('.modal-floating-nonmodal.active')]
+                    .some(other => other !== modal && (Number.parseInt(window.getComputedStyle(other).zIndex || '0', 10) || 0) >= globalZ);
+                return !higherFloating;
             },
             close: () => {
                 if (typeof window.uiHelperFunctions?.closeModal !== 'function') return false;
@@ -798,8 +829,11 @@
             storage: sessionStorage,
             sessionKey: TAB_SESSION_KEY,
             canPersist: () => !restoringTabs,
-            onActivate: viewId => {
+            onActivate: (viewId, activeView) => {
                 launchpadController?.setActive(mounted && viewId === 'launchpad');
+                if (mounted && !restoringTabs && activeView?.kind === 'embedded') {
+                    dismissNonModalFloatingOverlays();
+                }
                 syncEmbeddedActivation();
                 if (mounted && viewId === 'home') {
                     const messageInput = document.getElementById('messageInput');

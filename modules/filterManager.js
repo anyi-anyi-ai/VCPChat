@@ -7,8 +7,8 @@ window.filterManager = (() => {
     const FLOATING_POS_STORAGE_PREFIX = 'vcp_floating_modal_pos_';
     const FLOATING_SIZE_STORAGE_PREFIX = 'vcp_floating_modal_size_';
     const FLOATING_Z_BASE = 1410;
-    const FLOATING_Z_MAX = 1990;
-    let nextFloatingZ = 1420;
+    const FLOATING_Z_MIN = 1405;
+    const FLOATING_Z_MAX = 1489;
     let floatingGlobalListenersBound = false;
 
     function getFloatingModalIdsSet() {
@@ -133,20 +133,51 @@ window.filterManager = (() => {
         };
     }
 
+    function getEffectiveFloatingZIndex(modal) {
+        const inlineZ = Number.parseInt(modal?.style?.zIndex || '', 10);
+        if (Number.isFinite(inlineZ) && inlineZ > 0) return inlineZ;
+        const computedZ = Number.parseInt(window.getComputedStyle?.(modal)?.zIndex || '', 10);
+        return Number.isFinite(computedZ) && computedZ > 0 ? computedZ : FLOATING_Z_BASE;
+    }
+
+    function getOtherActiveFloatingModals(modal) {
+        return Array.from(document.querySelectorAll('.modal.modal-floating-nonmodal.active'))
+            .filter(node => node && node !== modal);
+    }
+
     function bringFloatingModalToFront(modal) {
         if (!modal || !modal.classList?.contains('modal-floating-nonmodal')) return;
-        if (nextFloatingZ >= FLOATING_Z_MAX) {
-            const modals = FLOATING_MODAL_IDS
-                .map(id => document.getElementById(id))
-                .filter(Boolean)
-                .sort((a, b) => (parseInt(a.style.zIndex || '0', 10) || FLOATING_Z_BASE) - (parseInt(b.style.zIndex || '0', 10) || FLOATING_Z_BASE));
-            modals.forEach((item, index) => {
-                item.style.zIndex = String(FLOATING_Z_BASE + index);
-            });
-            nextFloatingZ = FLOATING_Z_BASE + modals.length;
+        const currentZ = getEffectiveFloatingZIndex(modal);
+        const others = getOtherActiveFloatingModals(modal);
+        if (others.length === 0) {
+            if (currentZ !== FLOATING_Z_BASE) {
+                modal.style.zIndex = String(FLOATING_Z_BASE);
+            }
+            return;
         }
-        nextFloatingZ += 1;
-        modal.style.zIndex = String(nextFloatingZ);
+        const maxOther = others.reduce((highest, node) => Math.max(highest, getEffectiveFloatingZIndex(node)), 0);
+        if (currentZ >= FLOATING_Z_BASE && currentZ > maxOther && currentZ <= FLOATING_Z_MAX) return;
+        modal.style.zIndex = String(Math.min(FLOATING_Z_MAX, Math.max(FLOATING_Z_BASE, maxOther) + 1));
+    }
+
+    function yieldFloatingModalBelow(modal, otherModal) {
+        if (!modal || !otherModal || modal === otherModal) return;
+        if (!modal.classList?.contains('active') || !modal.classList?.contains('modal-floating-nonmodal')) return;
+        const otherZ = getEffectiveFloatingZIndex(otherModal);
+        const currentZ = getEffectiveFloatingZIndex(modal);
+        if (otherZ > 0 && currentZ >= otherZ) {
+            modal.style.zIndex = String(Math.max(FLOATING_Z_MIN, otherZ - 1));
+        }
+    }
+
+    function yieldManagedFloatingModalsBelow(otherModal) {
+        if (!otherModal) return;
+        FLOATING_MODAL_IDS.forEach((modalId) => {
+            const modal = document.getElementById(modalId);
+            if (modal && modal !== otherModal) {
+                yieldFloatingModalBelow(modal, otherModal);
+            }
+        });
     }
 
     function positionFloatingModal(modalId) {
@@ -299,7 +330,6 @@ window.filterManager = (() => {
             if (event.button !== undefined && event.button !== 0) return;
 
             event.preventDefault();
-            event.stopPropagation();
             bringFloatingModalToFront(modal);
 
             const rect = content.getBoundingClientRect?.() || {};
@@ -476,9 +506,23 @@ window.filterManager = (() => {
 
         document.addEventListener('modal-visibility-changed', (event) => {
             const { modalId, active } = event.detail || {};
-            if (active && getFloatingModalIdsSet().has(modalId)) {
+            if (!modalId || !active) return;
+            if (getFloatingModalIdsSet().has(modalId)) {
                 activateFloatingModal(modalId);
+                return;
             }
+            queueMicrotask(() => {
+                const other = document.getElementById(modalId);
+                if (other?.classList?.contains('modal-floating-nonmodal') && other.classList.contains('active')) {
+                    yieldManagedFloatingModalsBelow(other);
+                }
+            });
+        });
+
+        document.addEventListener('pointerdown', (event) => {
+            const other = event.target?.closest?.('.modal.modal-floating-nonmodal.active');
+            if (!other) return;
+            yieldManagedFloatingModalsBelow(other);
         });
 
         window.addEventListener('resize', () => {
@@ -749,10 +793,7 @@ window.filterManager = (() => {
      */
     async function deleteFilterRule(ruleId) {
         if (await _uiHelper.showConfirmDialog('确定要删除这条过滤规则吗？', '删除确认', '删除', '取消', true)) {
-            const settings = getGlobalSettings();
-            settings.filterRules = settings.filterRules.filter(r => r.id !== ruleId);
-            setGlobalSettings(settings);
-            await saveFilterSettings();
+            if (!await updateRules('filterRules', rules => rules.filter(r => r.id !== ruleId))) return;
             renderFilterRulesList();
             updateFilterStatusDisplay();
         }
@@ -763,15 +804,9 @@ window.filterManager = (() => {
      * @param {string} ruleId
      */
     async function toggleFilterRule(ruleId) {
-        const settings = getGlobalSettings();
-        const rule = settings.filterRules.find(r => r.id === ruleId);
-        if (rule) {
-            rule.enabled = !rule.enabled;
-            setGlobalSettings(settings);
-            await saveFilterSettings();
-            renderFilterRulesList();
-            updateFilterStatusDisplay();
-        }
+        if (!await updateRules('filterRules', rules => rules.map(r => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)))) return;
+        renderFilterRulesList();
+        updateFilterStatusDisplay();
     }
 
     /**
@@ -779,6 +814,7 @@ window.filterManager = (() => {
      * @param {FilterRule|null} ruleToEdit
      */
     function openFilterRuleEditor(ruleToEdit = null) {
+        ruleEditors.filterRuleEditorModal = {};
         _uiHelper.openModal('filterRuleEditorModal');
         
         const modal = document.getElementById('filterRuleEditorModal');
@@ -839,22 +875,11 @@ window.filterManager = (() => {
             return;
         }
 
-        if (ruleId) {
-            const ruleIndex = settings.filterRules.findIndex(r => r.id === ruleId);
-            if (ruleIndex !== -1) {
-                settings.filterRules[ruleIndex] = { ...settings.filterRules[ruleIndex], ...ruleData };
-            }
-        } else {
-            const newRule = {
-                id: `rule_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                ...ruleData
-            };
-            settings.filterRules.push(newRule);
-        }
-        
-        setGlobalSettings(settings);
-        await saveFilterSettings();
-        _uiHelper.closeModal('filterRuleEditorModal');
+        const newId = `rule_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        const saved = await submitRuleEditor('filterRuleEditorModal', 'filterRules', rules => (ruleId
+            ? rules.map(r => (r.id === ruleId ? { ...r, ...ruleData } : r))
+            : [...rules, { id: newId, ...ruleData }]));
+        if (!saved) return;
         renderFilterRulesList();
         updateFilterStatusDisplay();
     }
@@ -942,6 +967,7 @@ window.filterManager = (() => {
     }
 
     function openToolAutoApprovalRuleEditor(ruleToEdit = null) {
+        ruleEditors.toolAutoApprovalRuleEditorModal = {};
         _uiHelper.openModal('toolAutoApprovalRuleEditorModal');
         activateFloatingModal('toolAutoApprovalRuleEditorModal');
 
@@ -993,59 +1019,76 @@ window.filterManager = (() => {
             }
         }
 
-        if (ruleId) {
-            const ruleIndex = settings.toolAutoApprovalRules.findIndex(r => r.id === ruleId);
-            if (ruleIndex !== -1) {
-                settings.toolAutoApprovalRules[ruleIndex] = { ...settings.toolAutoApprovalRules[ruleIndex], ...ruleData };
-            }
-        } else {
-            settings.toolAutoApprovalRules.push({
-                id: `auto_approval_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                ...ruleData
-            });
-        }
-
-        setGlobalSettings(settings);
-        await saveFilterSettings();
-        _uiHelper.closeModal('toolAutoApprovalRuleEditorModal');
+        const newId = `auto_approval_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        const saved = await submitRuleEditor('toolAutoApprovalRuleEditorModal', 'toolAutoApprovalRules', rules => (ruleId
+            ? rules.map(r => (r.id === ruleId ? { ...r, ...ruleData } : r))
+            : [...rules, { id: newId, ...ruleData }]));
+        if (!saved) return;
         renderToolAutoApprovalRulesList();
         updateToolAutoApprovalStatusDisplay();
     }
 
     async function deleteToolAutoApprovalRule(ruleId) {
         if (await _uiHelper.showConfirmDialog('确定要删除这条默认允许工具规则吗？', '删除确认', '删除', '取消', true)) {
-            const settings = normalizeToolAutoApprovalRules(getGlobalSettings());
-            settings.toolAutoApprovalRules = settings.toolAutoApprovalRules.filter(r => r.id !== ruleId);
-            setGlobalSettings(settings);
-            await saveFilterSettings();
+            if (!await updateRules('toolAutoApprovalRules', rules => rules.filter(r => r.id !== ruleId))) return;
             renderToolAutoApprovalRulesList();
             updateToolAutoApprovalStatusDisplay();
         }
     }
 
     async function toggleToolAutoApprovalRule(ruleId) {
-        const settings = normalizeToolAutoApprovalRules(getGlobalSettings());
-        const rule = settings.toolAutoApprovalRules.find(r => r.id === ruleId);
-        if (rule) {
-            rule.enabled = !rule.enabled;
-            setGlobalSettings(settings);
-            await saveFilterSettings();
-            renderToolAutoApprovalRulesList();
-            updateToolAutoApprovalStatusDisplay();
-        }
+        if (!await updateRules('toolAutoApprovalRules', rules => rules.map(r => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)))) return;
+        renderToolAutoApprovalRulesList();
+        updateToolAutoApprovalStatusDisplay();
     }
 
     /**
-     * 保存过滤设置到文件
+     * 把一组通知设置写入文件，成功返回 true
      */
-    async function saveFilterSettings() {
-        const result = await saveSettingsPatch({ filterRules: getGlobalSettings().filterRules });
-
-        if (!result.success) {
-            _uiHelper.showToastNotification(`保存过滤设置失败: ${result.error}`, 'error');
-        } else {
-            publishFilterState('rules-saved');
+    async function saveFilterSettings(patch) {
+        try {
+            const result = await saveSettingsPatch(patch);
+            if (!result?.success) throw new Error(result?.error || '未知错误');
+        } catch (error) {
+            _uiHelper.showToastNotification(`保存过滤设置失败: ${error.message}`, 'error');
+            return false;
         }
+        // 写盘成功后才更新内存，失败时界面和实际设置保持一致
+        setGlobalSettings({ ...getGlobalSettings(), ...patch });
+        publishFilterState('rules-saved');
+        return true;
+    }
+
+    let ruleSaveQueue = Promise.resolve();
+    /** 规则改动依次写盘，每次都以最新的已保存规则为准 */
+    function updateRules(key, change) {
+        const run = ruleSaveQueue.then(() => {
+            const rules = getGlobalSettings()[key];
+            return saveFilterSettings({ [key]: change(Array.isArray(rules) ? rules : []) });
+        }).catch(error => {
+            console.error('[FilterManager] Failed to update rules:', error);
+            _uiHelper.showToastNotification(`保存过滤设置失败: ${error.message}`, 'error');
+            return false;
+        });
+        // 一次出错不能挡住后面的保存
+        ruleSaveQueue = run.catch(() => false);
+        return run;
+    }
+
+    // 每次打开编辑窗换一个会话：保存期间的重复提交忽略，迟到的结果只关闭发起它的那次编辑
+    const ruleEditors = {};
+    async function submitRuleEditor(modalId, key, change) {
+        const editor = ruleEditors[modalId];
+        if (editor.saving) return false;
+        editor.saving = true;
+        let saved = false;
+        try {
+            saved = await updateRules(key, change);
+        } finally {
+            editor.saving = false;
+        }
+        if (saved && ruleEditors[modalId] === editor) _uiHelper.closeModal(modalId);
+        return saved;
     }
 
     /**
@@ -1191,12 +1234,17 @@ window.filterManager = (() => {
                 if (toolAutoApprovalEnabledCheckbox && !toolAutoApprovalEnabledCheckbox.dataset.boundAutoApprovalToggle) {
                     toolAutoApprovalEnabledCheckbox.checked = getGlobalSettings().toolAutoApprovalEnabled === true;
                     toolAutoApprovalEnabledCheckbox.addEventListener('change', async () => {
-                        const settings = normalizeToolAutoApprovalRules(getGlobalSettings());
-                        settings.toolAutoApprovalEnabled = toolAutoApprovalEnabledCheckbox.checked;
-                        setGlobalSettings(settings);
-                        await saveFilterSettings();
+                        const enabled = toolAutoApprovalEnabledCheckbox.checked;
+                        const previous = getGlobalSettings().toolAutoApprovalEnabled === true;
+                        toolAutoApprovalEnabledCheckbox.disabled = true;
+                        const saved = await saveFilterSettings({ toolAutoApprovalEnabled: enabled });
+                        if (!saved) {
+                            toolAutoApprovalEnabledCheckbox.checked = previous;
+                            toolAutoApprovalEnabledCheckbox.dispatchEvent(new Event('vcp-uiux-sync', { bubbles: true }));
+                        }
+                        toolAutoApprovalEnabledCheckbox.disabled = false;
                         updateToolAutoApprovalStatusDisplay();
-                        _uiHelper.showToastNotification(`工具默认允许已${settings.toolAutoApprovalEnabled ? '开启' : '关闭'}`, 'info');
+                        if (saved) _uiHelper.showToastNotification(`工具默认允许已${enabled ? '开启' : '关闭'}`, 'info');
                     });
                     toolAutoApprovalEnabledCheckbox.dataset.boundAutoApprovalToggle = 'true';
                 }

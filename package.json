@@ -26,7 +26,11 @@
     "evidence:managed": "node scripts/vcpchat-release-evidence.mjs",
     "start:desktop": "electron . --desktop-only",
     "start:rag-observer": "electron . --rag-observer-only",
-    "build": "node rust_chat_data_service/build-runtime.js && node rust_voice_input_engine/build-runtime.js && node rust_projectforge_indexer/build-runtime.js",
+    "build": "node rust_chat_data_service/build-runtime.js && node rust_voice_input_engine/build-runtime.js && node rust_projectforge_indexer/build-runtime.js && npm run build:shield && npm run build:visibility",
+    "build:visibility": "node rust_visibility/build-runtime.js",
+    "test:desktop-visibility": "node -e \"require('node:child_process').execFileSync(require('electron'),['--disable-gpu','--disable-direct-composition','tests/fixtures/desktop-visibility-smoke.cjs'],{stdio:'inherit'})\"",
+    "build:shield": "node rust_loom_shield/build-runtime.js",
+    "test:shield": "node -e \"require('node:child_process').execFileSync(require('electron'),['tests/loom-shield.electron.cjs'],{stdio:'inherit'})\"",
     "build:pf-indexer": "node rust_projectforge_indexer/build-runtime.js",
     "test:voice-input-parser": "cargo test --manifest-path rust_voice_input_engine/Cargo.toml --locked",
     "test:voice-input": "npm run test:voice-input-parser && node --test tests/voice-input-engine.test.js",
@@ -50,16 +54,14 @@
     "guard:ui-async-state": "node scripts/check-ui-async-state-matrix.mjs",
     "guard:ui-task-journeys": "node scripts/check-ui-task-journeys.mjs",
     "guard:theme-provenance": "node scripts/check-theme-provenance.mjs",
-    "test:chat-kernel": "node --test tests/chat-*.test.mjs tests/content-*.test.mjs tests/stream-*.test.mjs tests/main-chat-*.test.mjs tests/topic-selection-readiness.test.mjs tests/owned-preload-subscription.test.mjs tests/non-streaming-event-consumer.test.mjs tests/stream-transient-history.test.mjs tests/lifecycle-scope.test.js tests/lifecycle-inspector.test.js tests/chat-manager-selection-race.test.js tests/history-watcher-lease-manager.test.js tests/message-edit-watcher-failure.test.js tests/stream-manager-terminal-cleanup.test.js tests/ui-helper-chat-scroll-follow.test.js tests/diagnostics-snapshot.test.js tests/stability-log.test.js tests/launch-marks.test.js tests/main-window-background-throttling.test.mjs",
+    "test:chat-kernel": "node --test tests/chat-*.test.mjs tests/content-*.test.mjs tests/stream-*.test.mjs tests/main-chat-*.test.mjs tests/topic-selection-readiness.test.mjs tests/owned-preload-subscription.test.mjs tests/stream-transient-history.test.mjs tests/lifecycle-scope.test.js tests/lifecycle-inspector.test.js tests/chat-manager-selection-race.test.js tests/history-watcher-lease-manager.test.js tests/message-edit-watcher-failure.test.js tests/stream-manager-terminal-cleanup.test.js tests/ui-helper-chat-scroll-follow.test.js tests/diagnostics-snapshot.test.js tests/stability-log.test.js tests/launch-marks.test.js tests/main-window-background-throttling.test.mjs",
     "build:chat-event-graph": "node scripts/build-chat-event-graph.mjs",
     "test:features": "node scripts/app-features.cjs test",
     "check:chat-contracts": "node scripts/check-chat-contracts.mjs",
-    "test:chat-contract-invariants": "node scripts/run-chat-contract-invariants.mjs && node scripts/test-chat-contract-invalid.mjs",
     "check:artifact-plane": "node scripts/check-artifact-plane.mjs",
     "test:built-artifact-smoke": "node scripts/test-built-artifact-smoke.mjs",
-    "test:chat-transcript-snapshot": "node scripts/test-chat-transcript-snapshot.mjs",
     "test:side-pane": "node --test tests/powershell-output-boundaries.test.js tests/side-pane-*.test.mjs tests/side-chat-*.test.mjs tests/side-browser-address.test.mjs tests/side-plan-revert-confirmation.test.mjs tests/sidebar-resizer-lifecycle.test.mjs tests/conversation-status-panel.test.mjs tests/domain-activator.test.js tests/browser-handlers.test.js tests/git-service.test.js tests/git-watcher.test.js tests/git-file-diff.test.mjs tests/git-changes-source.test.mjs tests/git-workspace-source.test.mjs",
-    "test:workbench": "node --test tests/git-mutation-outcome.test.js tests/side-plan-revert-record-failure.test.cjs tests/source-service.test.js tests/main-chat-send-owner.test.mjs tests/notification-renderer-lifecycle.test.mjs tests/dom-listener-owner.test.mjs tests/terminal-cd-command.test.js tests/workspace-handlers-sender.test.js tests/side-pane-ipc-sender.test.js tests/side-chat-save-failure.test.mjs tests/history-mutation-queue.test.cjs tests/side-chat-regenerate-busy.test.mjs tests/conversation-current-source.test.mjs tests/conversation-scope.test.mjs tests/conversation-status-races.test.mjs tests/design-system-boundary.test.mjs tests/group-chat-url.test.js tests/group-stream-watchdog.test.js tests/line-diff-budget.test.mjs tests/main-composer-commands.test.mjs tests/message-file-changes-projectforge.test.mjs tests/message-file-changes.test.mjs tests/messenger-presentation.test.mjs tests/model-trajectory-handlers.test.js tests/model-trajectory-model.test.mjs tests/model-trajectory-recorder.test.js tests/notification-center.test.js tests/popover-window-blur.test.mjs tests/projectforge-changes-source.test.mjs tests/selection-reference.test.mjs tests/shared-source.test.mjs tests/source-handlers-sender.test.js tests/state-subscriptions.test.js tests/terminal-command-run-watch.test.js tests/terminal-native-helper.test.js tests/terminal-package-closure.test.js tests/tool-approval-card-enhancement.test.mjs tests/tool-presentation-settings.test.cjs tests/tool-presentation.test.mjs tests/message-renderer-tool-cards.test.mjs tests/tool-request-malformed-marker.test.mjs",
+    "test:workbench": "node --test tests/git-mutation-outcome.test.js tests/side-plan-revert-record-failure.test.cjs tests/source-service.test.js tests/main-chat-send-owner.test.mjs tests/notification-renderer-lifecycle.test.mjs tests/dom-listener-owner.test.mjs tests/terminal-cd-command.test.js tests/workspace-handlers-sender.test.js tests/side-pane-ipc-sender.test.js tests/side-chat-core.test.mjs tests/side-chat-edit-save.test.mjs tests/history-mutation-queue.test.cjs tests/conversation-current-source.test.mjs tests/conversation-scope.test.mjs tests/conversation-status-races.test.mjs tests/design-system-boundary.test.mjs tests/group-chat-url.test.js tests/group-stream-watchdog.test.js tests/line-diff-budget.test.mjs tests/main-composer-commands.test.mjs tests/message-file-changes-projectforge.test.mjs tests/message-file-changes.test.mjs tests/messenger-presentation.test.mjs tests/model-trajectory-handlers.test.js tests/model-trajectory-model.test.mjs tests/model-trajectory-recorder.test.js tests/notification-center.test.js tests/popover-window-blur.test.mjs tests/projectforge-changes-source.test.mjs tests/selection-reference.test.mjs tests/shared-source.test.mjs tests/source-handlers-sender.test.js tests/state-subscriptions.test.js tests/terminal-command-run-watch.test.js tests/terminal-native-helper.test.js tests/terminal-package-closure.test.js tests/tool-approval-card-enhancement.test.mjs tests/tool-presentation-settings.test.cjs tests/tool-presentation.test.mjs tests/message-renderer-tool-cards.test.mjs tests/tool-request-malformed-marker.test.mjs",
     "check:chat-evidence": "node scripts/check-chat-evidence.mjs",
     "check:chat-release-evidence": "node scripts/check-chat-release-evidence.mjs",
     "write:chat-evidence-manifest": "node scripts/write-chat-evidence-manifest.mjs",
@@ -126,14 +128,11 @@
     "@babel/parser": "^7.29.9",
     "@chenglou/pretext": "^0.0.8",
     "@xterm/headless": "^6.0.0",
-    "animejs": "^4.0.2",
     "axios": "^1.10.0",
     "better-sqlite3": "^13.0.3",
     "cheerio": "^1.1.2",
     "child_process": "^1.0.2",
     "chokidar": "^4.0.3",
-    "clientside-search": "^1.8.1",
-    "clipboard-event": "^1.6.0",
     "codemirror": "^5.65.19",
     "css-tree": "^3.2.1",
     "diff-match-patch": "^1.0.5",
@@ -144,8 +143,6 @@
     "flexsearch": "^0.8.212",
     "fs-extra": "^11.3.2",
     "glob": "^10.0.0",
-    "hnswlib-node": "^3.0.0",
-    "html2canvas": "^1.4.1",
     "iconv-lite": "^0.6.3",
     "ignore": "7.0.5",
     "js-yaml": "^5.4.2",
@@ -156,7 +153,7 @@
     "marked": "^12.0.0",
     "minimatch": "^9.0.0",
     "morphdom": "^2.7.7",
-    "music-metadata": "^11.4.0",
+    "music-metadata": "^13.9.1",
     "node-fetch": "^3.3.2",
     "node-pty": "^1.1.0-beta37",
     "node-schedule": "^2.1.1",
@@ -165,16 +162,12 @@
     "pdf-poppler": "^0.2.1",
     "pinyin-pro": "^3.29.5",
     "pixi.js": "^8.20.1",
-    "portfinder": "^1.0.37",
     "puppeteer": "^25.9.0",
     "sharp": "^0.35.3",
     "sherpa-onnx-node": "^1.13.8",
     "smol-toml": "^1.9.0",
     "stylelint": "^16.25.0",
     "stylelint-config-standard": "39.0.1",
-    "superdoc": "^1.45.0",
-    "tesseract.js": "^6.0.1",
-    "three": "^0.178.0",
     "tmp": "^0.2.5",
     "trash": "^9.0.0",
     "turndown": "^7.2.1",
@@ -183,6 +176,9 @@
     "xterm": "^5.3.0",
     "xterm-addon-fit": "^0.8.0"
   },
+  "allowScripts": {
+    "better-sqlite3": false
+  },
   "optionalDependencies": {
     "electron-edge-js": "^44.0.0"
   },
@@ -190,6 +186,8 @@
     "appId": "com.vcp.chatdesktop",
     "productName": "VCP聊天客户端",
     "asarUnpack": [
+      "Desktopmodules/bin/win32-x64/vcp_visibility.exe",
+      "rust_loom_shield/shield.node",
       "modules/services/chatDataService/bin/**/*",
       "audio_engine/**/*",
       "rust_assistant_engine/runtime/**/*",
@@ -211,6 +209,8 @@
       "VCPDistributedServer/shared/**/*"
     ],
     "files": [
+      "rust_loom_shield/shield.node",
+      "Loommodules/**/*",
       "main.js",
       "preload.js",
       "preloads/**/*",
@@ -238,6 +238,9 @@
       "VCPDistributedServer/Plugin/PowerShellExecutor/commandRunStore.js",
       "VCPDistributedServer/Plugin/PowerShellExecutor/commandCapture.js",
       "VCPDistributedServer/Plugin/PowerShellExecutor/terminalPool.js",
+      "VCPDistributedServer/Plugin/PowerShellExecutor/shellEditor.js",
+      "VCPDistributedServer/Plugin/PowerShellExecutor/commandSecurityCheck.js",
+      "VCPDistributedServer/Plugin/PowerShellExecutor/secretRedactor.js",
       "VCPDistributedServer/Plugin/PowerShellExecutor/backgroundTaskStore.js",
       "VCPDistributedServer/Plugin/PowerShellExecutor/terminalOutputSanitizer.js",
       "VCPDistributedServer/Plugin/PowerShellExecutor/command-output-parser.js",
@@ -269,14 +272,25 @@
     },
     "afterPack": "scripts/electron-builder-bootstrap-hooks.cjs",
     "mac": {
+      "files": [
+        "VCPDistributedServer/Plugin/PTYShellExecutor/*.js",
+        "VCPDistributedServer/Plugin/PTYShellExecutor/plugin-manifest.json",
+        "VCPDistributedServer/Plugin/PTYShellExecutor/gui/**/*"
+      ],
       "category": "public.app-category.productivity",
       "icon": "assets/icon.icns"
     },
     "win": {
       "target": "nsis",
+      "files": ["Desktopmodules/bin/win32-x64/vcp_visibility.exe"],
       "icon": "assets/icon.ico"
     },
     "linux": {
+      "files": [
+        "VCPDistributedServer/Plugin/PTYShellExecutor/*.js",
+        "VCPDistributedServer/Plugin/PTYShellExecutor/plugin-manifest.json",
+        "VCPDistributedServer/Plugin/PTYShellExecutor/gui/**/*"
+      ],
       "target": "AppImage",
       "icon": "assets"
     }

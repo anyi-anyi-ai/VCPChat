@@ -1,5 +1,7 @@
+import { createLiveCalls } from './liveFcCards.js';
+import { frameBudget, createPreviewQueue } from './streamBudget.js';
 import { createHostedToolCallCard, renderHostedAssistantSegments } from './hostedToolCallRendering.js';
-import { appendAssistantSegmentText } from '../chat/hostedToolHistory.js';
+import { appendAssistantSegmentText, mayBecomeReceipt } from '../chat/hostedToolHistory.js';
 import { collectToolBatchRanges } from './toolBatchRegions.js';
 import { createStreamIslandGate } from './streamIslandGate.js';
 import { findExplicitStablePrefix, createStableBoundaryState } from './streamStableBoundary.js';
@@ -1074,6 +1076,7 @@ function renderStreamFrame(messageId) {
     }
 
     let { contentDiv, messageItem } = cachedDom;
+    if (messageItem.dataset?.stopPending) return;
     ensureStreamMessageAtFinalFloor(messageItem);
     const receivedText = accumulatedStreamText.get(messageId) || "";
     const segmentState = getOrCreateStreamSegmentState(messageId);
@@ -1121,6 +1124,11 @@ function renderStreamFrame(messageId) {
             segmentState.hostedSealedChars += segment.content?.length || 0;
             if (segment.tool_calls) {
                 const batch = createHostedToolCallCard(contentDiv.ownerDocument, segment.tool_calls);
+                const live = segmentState.liveBatches?.get(segment.tool_calls);
+                if (live) {
+                    live.commit(batch, segment.tool_calls);
+                    segmentState.liveBatches.delete(segment.tool_calls);
+                }
                 node.replaceWith(...batch.childNodes);
                 toolsChanged = true;
             } else {
@@ -1145,8 +1153,29 @@ function renderStreamFrame(messageId) {
         }
         messageItem.classList.add('streaming');
         messageItem.classList.remove('thinking');
+        const previews = segmentState.previewQueue;
+        if (previews?.chars || segmentState.parkedPreview?.size) {
+            const view = segmentState.previewView ??= createLiveCalls(contentDiv.ownerDocument);
+            if (messageRoot.lastChild !== view.root) messageRoot.append(view.root);
+            const immediate = !shouldEnableSmoothStreaming() || shouldDrainWholeBacklog();
+            if (segmentState.parkedPreview) {
+                const packets = [];
+                for (const { index, id, name, arguments: args } of segmentState.parkedPreview.values()) {
+                    packets.push({ replace: name?.replace, parts: [{ index, id, name: name?.value }] });
+                    if (args) packets.push({ replace: args.replace, parts: [{ index, arguments: args.value }] });
+                }
+                if (view.append(packets, false)) toolsChanged = true;
+                segmentState.parkedPreview = null;
+            }
+            const budget = frameBudget(previews?.chars || 0, settings?.minChunkBufferSize, messageIsFinalized(messageId), immediate);
+            const animate = !immediate && settings?.streamAnimationPreset !== 'none';
+            if (previews?.chars && view.append(previews.take(budget), animate)) toolsChanged = true;
+            if (previews?.chars) pendingDirectRenderMessages.add(messageId);
+        }
         if (toolsChanged) refs.presentStreamTools?.(messageRoot);
         if (!activeTail) return true;
+        // 还可能封成回执的尾段不当正文画：工具结果不会先整块展开，再在封口时收进工具卡。
+        if (mayBecomeReceipt(segmentState.hostedSegments, segmentState.hostedSealedCount)) return true;
         contentDiv = activeTail;
         if (segmentState.activeHostedTail !== activeTail) {
             segmentState.activeHostedTail = activeTail;
@@ -1344,6 +1373,7 @@ function renderStreamFrame(messageId) {
     });
     const rawHtml = patched ? null : prepareChatMediaHtml(parsed, ownerDocument());
 
+    const quietEnter = segmentState.quietEnter === true;
     if (!patched && refs.morphdom) {
         try {
             refs.morphdom(tailRoot, `<div>${rawHtml}</div>`, {
@@ -1470,7 +1500,7 @@ function renderStreamFrame(messageId) {
                         ? Math.min(2000, Math.max(100, rawDuration))
                         : 500;
 
-                    if (animationPreset !== 'none') {
+                    if (animationPreset !== 'none' && !quietEnter) {
                         node.classList.add('vcp-stream-element-fade-in');
 
                         // 清理时间跟随设置时长，额外保留一帧级缓冲供 morphdom 继承动态类。
@@ -1531,33 +1561,61 @@ function throttledScrollToBottom(messageId) {
     scrollThrottleTimers.set(messageId, timerId);
 }
 
+// Only retain the unplayed suffix. Replacement is per field, not per packet.
+function foldParkedPreview(state, packet) {
+    const slots = state.parkedPreview ??= new Map();
+    for (const part of packet.parts) {
+        const index = part?.index;
+        if (!Number.isSafeInteger(index) || index < 0 || index >= 1024) continue;
+        const slot = slots.get(index) ?? { index };
+        if (part.id) slot.id = part.id;
+        for (const key of ['name', 'arguments']) {
+            if (typeof part[key] !== 'string') continue;
+            if (packet.replace) slot[key] = { replace: true, value: part[key] };
+            else (slot[key] ??= { replace: false, value: '' }).value += part[key];
+        }
+        slots.set(index, slot);
+    }
+}
+
+function parkPlayback(messageId, state) {
+    state.queuedChars = 0;
+    state.visibleTextLength = (accumulatedStreamText.get(messageId) || '').length;
+    if (state.previewQueue) {
+        for (const packet of state.previewQueue.take(Infinity)) foldParkedPreview(state, packet);
+        state.previewQueue = null;
+    }
+    clearOwnedTimeout(state.islandGateTimer);
+    state.islandGateTimer = null;
+    pendingDirectRenderMessages.delete(messageId);
+    if (!streamingTimers.delete(messageId)) return;
+    if (!streamingTimers.size && globalRenderLoopFrameHandle !== null) {
+        cancelScheduledAnimationFrame(globalRenderLoopFrameHandle);
+        globalRenderLoopFrameHandle = null;
+        globalRenderLoopRunning = false;
+    }
+    onFrameActivityChanged?.();
+}
 function processAndRenderSmoothChunk(messageId) {
     const queue = streamingChunkQueues.get(messageId);
     const segmentState = getOrCreateStreamSegmentState(messageId);
+    if (!isMessageForCurrentView(messageContextMap.get(messageId))) return parkPlayback(messageId, segmentState);
     let shouldRender = false;
 
-    if (queue && queue.length > 0) {
-        const globalSettings = refs.globalSettingsRef.get();
-        const minChunkSize = globalSettings.minChunkBufferSize !== undefined && globalSettings.minChunkBufferSize >= 1 ? globalSettings.minChunkBufferSize : 1;
-        const queuedChars = Math.max(0, segmentState.queuedChars);
-        const isFinalized = messageIsFinalized(messageId);
-        const adaptiveTarget = Math.ceil(queuedChars / (isFinalized ? 8 : 15));
-        // 页面隐藏时没有人看逐字动画，而且帧被节流到 ≥1 Hz：一次排空；刚切回前台的第一批帧也整段追平。
-        const drainTarget = shouldDrainWholeBacklog()
-            ? Number.POSITIVE_INFINITY
-            : Math.max(minChunkSize, adaptiveTarget, isFinalized ? 80 : 0);
+    if (queue && segmentState.queuedChars > 0) {
+        const drainTarget = frameBudget(segmentState.queuedChars, refs.globalSettingsRef.get()?.minChunkBufferSize,
+            messageIsFinalized(messageId), shouldDrainWholeBacklog());
 
-        // 自适应排空：队列越深，每帧消费越多；finalize 后加速追平，避免剩余文本瞬移。
-        // 使用 head 批量 splice，避免逐项 shift 导致数组反复搬移。
-        let processedChars = 0;
-        let consumedChunks = 0;
-        while (consumedChunks < queue.length && processedChars < drainTarget) {
-            processedChars += queue[consumedChunks].length;
-            consumedChunks += 1;
+        // SSE 可以任意合包。正文已在 accumulatedStreamText 中，只推进可见游标。
+        let count = Math.min(segmentState.queuedChars, Math.ceil(drainTarget));
+        if (count < segmentState.queuedChars) {
+            const text = accumulatedStreamText.get(messageId);
+            const end = segmentState.visibleTextLength + count;
+            const high = text.charCodeAt(end - 1), low = text.charCodeAt(end);
+            if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) count++;
         }
-        if (consumedChunks > 0) queue.splice(0, consumedChunks);
-        segmentState.queuedChars = Math.max(0, segmentState.queuedChars - processedChars);
-        segmentState.visibleTextLength += processedChars;
+        segmentState.queuedChars -= count;
+        segmentState.visibleTextLength += count;
 
         shouldRender = true;
     }
@@ -1655,7 +1713,6 @@ async function startStreamingMessage(message, passedMessageItem = null) {
         topicId: message.topicId || message.context?.topicId || refs.currentTopicIdRef.get(),
         isGroupMessage: message.isGroupMessage || message.context?.isGroupMessage || false,
         agentName: message.name || message.context?.agentName,
-        admissionToken: message.admissionToken || message.context?.admissionToken,
         avatarUrl: message.avatarUrl || message.context?.avatarUrl,
         avatarColor: message.avatarColor || message.context?.avatarColor,
         streamOperationId,
@@ -1737,9 +1794,11 @@ async function startStreamingMessage(message, passedMessageItem = null) {
         // 流所有权建立后保持准确的等待态。首个可见 token 到达时，
         // renderStreamFrame 才会原子移除 thinking 并建立 stable/tail 根。
         if (messageItem && messageItem.classList) {
-            messageItem.classList.add('streaming');
-            const initialVisibleText = accumulatedStreamText.get(messageId) || '';
-            messageItem.classList.toggle('thinking', initialVisibleText.trim() === '');
+            if (!messageItem.dataset?.stopPending) {
+                messageItem.classList.add('streaming');
+                const initialVisibleText = accumulatedStreamText.get(messageId) || '';
+                messageItem.classList.toggle('thinking', initialVisibleText.trim() === '');
+            }
             const contentDiv = messageItem.querySelector('.md-content');
             if (contentDiv) messageDomCache.set(messageId, { messageItem, contentDiv });
         }
@@ -1748,7 +1807,7 @@ async function startStreamingMessage(message, passedMessageItem = null) {
     // Initialize streaming state
     if (shouldEnableSmoothStreaming()) {
         if (!streamingChunkQueues.has(messageId)) {
-            streamingChunkQueues.set(messageId, []);
+            streamingChunkQueues.set(messageId, true); // 平滑播放已初始化，待播长度由 segmentState 持有
         }
     }
 
@@ -1834,13 +1893,14 @@ function startGlobalRenderLoop() {
             currentTime = performance.now();
         }
         // Only the very first paint has no preceding frame to throttle against.
-        const elapsed = lastFrameTime ? currentTime - lastFrameTime : FRAME_INTERVAL;
-        if (elapsed < FRAME_INTERVAL) {
+        const configured = shouldEnableSmoothStreaming() ? Number(refs.globalSettingsRef.get()?.smoothStreamIntervalMs) : 0;
+        const interval = Number.isFinite(configured) && configured >= 1 ? configured : FRAME_INTERVAL;
+        if (lastFrameTime && currentTime >= lastFrameTime && currentTime - lastFrameTime + 0.1 < interval) {
             scheduleNextRenderLoopFrame();
             return;
         }
 
-        lastFrameTime = currentTime - (elapsed % FRAME_INTERVAL); // More accurate timing
+        lastFrameTime = currentTime;
 
         // 处理所有活动的流式消息
         for (const [messageId, _] of streamingTimers) {
@@ -1858,7 +1918,7 @@ function startGlobalRenderLoop() {
                 continue;
             }
 
-            if (!streamingChunkQueues.get(messageId)?.length && !pendingDirectRenderMessages.has(messageId)) {
+            if (!streamSegmentStates.get(messageId)?.queuedChars && !pendingDirectRenderMessages.has(messageId)) {
                 // A tool wait is idle, not terminal. Preserve the empty smooth
                 // queue, operation identity, DOM and visible prefix for wakeup.
                 streamingTimers.delete(messageId);
@@ -1871,38 +1931,6 @@ function startGlobalRenderLoop() {
     }
 
     scheduleNextRenderLoopFrame();
-}
-
-/**
- * 🟢 智能分块策略：按语义单位（词/短语）拆分，而非字符
- */
-function intelligentChunkSplit(text) {
-    const MIN_SPLIT_SIZE = 20;
-    const MAX_CHUNK_SIZE = 10; // 每个语义块最大字符数
-
-    if (text.length < MIN_SPLIT_SIZE) {
-        return [text];
-    }
-
-    const regex = /[\u4e00-\u9fa5]+|[a-zA-Z0-9]+|[^\u4e00-\u9fa5a-zA-Z0-9\s]+|\s+/g;
-
-    // 单遍扫描并直接合并，避免 matchAll 先展开完整匹配数组。
-    const chunks = [];
-    let currentChunk = '';
-    let match;
-    while ((match = regex.exec(text)) !== null) {
-        const unit = match[0];
-        if (currentChunk.length + unit.length > MAX_CHUNK_SIZE) {
-            if (currentChunk) chunks.push(currentChunk);
-            currentChunk = unit;
-        } else {
-            currentChunk += unit;
-        }
-    }
-
-    if (currentChunk) chunks.push(currentChunk);
-
-    return chunks;
 }
 
 // 新 chunk 之前回看的字符数，用于捕获被网络分片切开的起止标记。
@@ -1966,9 +1994,23 @@ function shouldBypassSmoothQueue(messageId, textToAppend, accumulatedText) {
  * 必须连同前文一起推进 visibleTextLength，否则可见前缀会跳过前文、破坏文本顺序。
  * 实际场景中工具执行存在等待间隙，前文队列此时通常已排空。
  */
-function flushSmoothQueueForBurst(messageId, queue) {
+/**
+ * 视图重新订阅后，核心第一帧带来这条回复已生成的全部正文：在气泡出现的同一帧画到位并保持落底，
+ * 不留到下一帧再从“思考中”长出来；这些文字此前已经显示过，不再播入场动画。
+ */
+function catchUpStreamFrame(messageId) {
+    if (disposed || !activeStreamingMessages.has(messageId)
+        || messageInitializationStatus.get(messageId) !== 'ready') return;
     const segmentState = getOrCreateStreamSegmentState(messageId);
-    queue.length = 0;
+    if (!segmentState.queuedChars && !pendingDirectRenderMessages.has(messageId)) return;
+    flushSmoothQueueForBurst(messageId);
+    segmentState.quietEnter = true;
+    processAndRenderSmoothChunk(messageId);
+    segmentState.quietEnter = false;
+}
+
+function flushSmoothQueueForBurst(messageId) {
+    const segmentState = getOrCreateStreamSegmentState(messageId);
     segmentState.queuedChars = 0;
     segmentState.visibleTextLength = (accumulatedStreamText.get(messageId) || '').length;
     // 由全局 rAF 循环在下一帧渲染，沿用 processAndRenderSmoothChunk 的滚动跟随逻辑。
@@ -2031,16 +2073,38 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
     const activeContext = messageContextMap.get(messageId);
     if (streamOperationId && activeContext?.streamOperationId && activeContext.streamOperationId !== streamOperationId) return false;
     const hostedCalls = chunkData?.vcpHostedToolCalls;
-    if (Array.isArray(hostedCalls) && hostedCalls.length) {
+    const preview = chunkData?.vcpFcPreview;
+    if (preview !== undefined || (Array.isArray(hostedCalls) && hostedCalls.length)) {
         const state = getOrCreateStreamSegmentState(messageId);
+        if (preview) {
+            const text = accumulatedStreamText.get(messageId);
+            state.hostedSegments ??= text ? [{ content: text }] : [];
+            if (!isMessageForCurrentView(activeContext)) {
+                parkPlayback(messageId, state);
+                foldParkedPreview(state, preview);
+                return;
+            }
+            (state.previewQueue ??= createPreviewQueue()).push(preview);
+            pendingDirectRenderMessages.add(messageId);
+            wakeStreamFrames(messageId);
+            return;
+        }
+        state.parkedPreview = null;
+        const visible = isMessageForCurrentView(activeContext);
+        if (!visible) parkPlayback(messageId, state);
+        if (preview === null) state.previewView?.root.remove();
+        else if (state.previewView) {
+            (state.liveBatches ??= new Map()).set(hostedCalls, state.previewView);
+        }
+        state.previewView = null;
+        state.previewQueue = null;
+        if (preview === null) return;
         const text = accumulatedStreamText.get(messageId);
         state.hostedSegments ??= text ? [{ content: text }] : [];
         state.hostedSegments.push({ tool_calls: hostedCalls });
         state.hostedObservationDirty = true;
-        const queue = streamingChunkQueues.get(messageId);
-        if (queue) queue.length = 0;
         state.queuedChars = 0;
-        renderChunkDirectlyToDOM(messageId);
+        if (visible) renderChunkDirectlyToDOM(messageId);
         return;
     }
     // Extract text from chunk
@@ -2069,19 +2133,26 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
     const hostedState = streamSegmentStates.get(messageId);
     if (hostedState?.hostedSegments) {
         hostedState.hostedSegments = appendAssistantSegmentText(hostedState.hostedSegments, textToAppend);
+    }
+    if (!isMessageForCurrentView(activeContext)) {
+        // Keep the tool-region cursor valid across a view change mid-receipt.
+        if (shouldEnableSmoothStreaming()) shouldBypassSmoothQueue(messageId, textToAppend, currentAccumulated);
+        parkPlayback(messageId, getOrCreateStreamSegmentState(messageId));
+        return;
+    }
+    if (hostedState?.hostedSegments) {
         // A single network chunk can close a receipt AND begin ordinary prose.
         // Catch up only through the atomic boundary, then enqueue the remainder.
         const tail = hostedState.hostedSegments.at(-1);
         const queue = streamingChunkQueues.get(messageId);
         if (queue && tail.receipt) {
-            flushSmoothQueueForBurst(messageId, queue);
+            flushSmoothQueueForBurst(messageId);
             hostedState.toolResultDepth = 0;
             hostedState.toolResultScannedTo = currentAccumulated.length;
             renderChunkDirectlyToDOM(messageId);
             return;
         }
         if (queue && hostedState.hostedSegments.at(-2)?.receipt && tail.content.length < textToAppend.length) {
-            queue.length = 0;
             hostedState.queuedChars = 0;
             hostedState.visibleTextLength = currentAccumulated.length - tail.content.length;
             hostedState.toolResultDepth = 0;
@@ -2110,15 +2181,9 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
 
         if (shouldBypassSmoothQueue(messageId, textToAppend, currentAccumulated)) {
             // 超大块 / 工具结果：整块一次性投影，不切片匀速播放。
-            flushSmoothQueueForBurst(messageId, queue);
+            flushSmoothQueueForBurst(messageId);
         } else {
-            // 🟢 智能分块
-            const semanticChunks = intelligentChunkSplit(textToAppend);
-            const segmentState = getOrCreateStreamSegmentState(messageId);
-            for (const chunk of semanticChunks) {
-                queue.push(chunk);
-                segmentState.queuedChars += chunk.length;
-            }
+            getOrCreateStreamSegmentState(messageId).queuedChars += textToAppend.length;
         }
 
         // 🟢 使用全局循环替代单独的定时器
@@ -2132,7 +2197,7 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
  * Applies the terminal message model and DOM projection without writing durable history.
  * The StreamCoordinator owns the production commit point.
  */
-async function projectStreamTerminalInternal(messageId, finishReason, context, finalPayload = null) {
+async function projectStreamTerminalInternal(messageId, finishReason, context, finalPayload, publishModel) {
     if (disposed) return null;
     const expectedOperationId = finalPayload?.streamOperationId || context?.streamOperationId || null;
     const activeContext = messageContextMap.get(messageId);
@@ -2227,7 +2292,9 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
             assistantSegments,
             finishReason,
             usage: finalPayload?.usage,
+            terminalMessage: finalPayload?.terminalMessage,
             visible: isForCurrentView,
+            stillVisible: () => stillOwnsTerminal() && isMessageForCurrentView(storedContext),
         });
     } catch (error) {
         console.error(`[StreamManager] Could not finalize transient history for ${messageId}`, storedContext, error);
@@ -2236,13 +2303,6 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
     }
     if (!stillOwnsTerminal()) return null;
     if (!transientModel) {
-        // If it's an assistant chat and the message is not found,
-        // it's likely the window was reset. Ignore gracefully.
-        if (storedContext && storedContext.topicId === 'assistant_chat') {
-            console.warn(`[StreamManager] Message ${messageId} not found in assistant history, likely due to reset. Ignoring.`);
-            discardStreamingMessage(messageId);
-            return;
-        }
         console.error(`[StreamManager] Message ${messageId} not found in history`, storedContext);
         discardStreamingMessage(messageId);
         return;
@@ -2250,8 +2310,11 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
 
     const { message, history: historyForThisMessage } = transientModel;
 
-    // Update UI if it's the current view
-    if (shouldProjectToDom) {
+    // Persistence owns this candidate even if the user navigates away during paint.
+    const model = { messageId, context: storedContext, content: finalFullText, finishReason, history: historyForThisMessage };
+    publishModel(model);
+    async function paintTerminal() {
+        if (!shouldProjectToDom || !isMessageForCurrentView(storedContext)) return;
         // 如果流帧补建已在终态到达前启动，先等待它退出。终态锁会使旧补建
         // 放弃其节点，随后由这里使用规范终稿建立唯一的最终投影。
         const pendingRecovery = streamDomRecoveryOperations.get(String(messageId));
@@ -2305,10 +2368,6 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
                     ? renderHostedAssistantSegments(assistantSegments, renderText, contentDiv.ownerDocument)
                     : renderText(finalFullText);
 
-                if ((message?.role || 'assistant') === 'assistant') {
-                    messageItem.dataset.vcpTerminalPersisting = 'true';
-                }
-
                 if (typeof refs.renderPostProcessedHtml === 'function') {
                     await refs.renderPostProcessedHtml(contentDiv, rawHtml, {
                         messageId,
@@ -2347,7 +2406,7 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
                 }
             }
 
-            if (!stillOwnsTerminal()) return null;
+            if (!stillOwnsTerminal() || !isMessageForCurrentView(storedContext)) return null;
             const nameTimeBlock = messageItem.querySelector('.name-time-block');
             if (nameTimeBlock && !nameTimeBlock.querySelector('.message-timestamp')) {
                 const timestampDiv = ownerDocument().createElement('div');
@@ -2361,35 +2420,13 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
 
     }
 
-    // Cleanup
-    streamingChunkQueues.delete(messageId);
-    pendingDirectRenderMessages.delete(messageId);
-    accumulatedStreamText.delete(messageId);
-    streamSegmentStates.delete(messageId);
-    refs.transientStreamHistory.discard?.(messageId);
-    cleanupDesktopPushState(messageId);
-
-    // Terminal means ownership has ended; no delayed cache lease survives `done`.
-    streamDomRecoveryOperations.delete(String(messageId));
-    messageDomCache.delete(messageId);
-    messageInitializationStatus.delete(messageId);
-    preBufferedChunks.delete(messageId);
-    messageContextMap.delete(messageId);
-    viewContextCache.delete(messageId);
-    messageRuntimeKeys.delete(String(messageId));
-    streamMessageModels.delete(messageId);
-
-    // 调用方（例如 Flowlock）需要基于真正落盘的完整文本解析最终控制协议。
-    return {
-        messageId,
-        context: storedContext,
-        content: finalFullText,
-        finishReason,
-        history: historyForThisMessage,
-    };
+    try { await paintTerminal(); }
+    catch (error) { console.error('[StreamManager] terminal decoration failed', messageId, error); }
+    // Shared finally releases runtime resources under the operation fence.
+    return stillOwnsTerminal() ? model : null;
 }
 
-function projectStreamTerminal(messageId, finishReason, context, finalPayload = null) {
+function projectStreamTerminal(messageId, finishReason, context, finalPayload = null, modelOnly = false) {
     const terminalKey = String(messageId);
     const operationId = finalPayload?.streamOperationId || context?.streamOperationId
         || messageContextMap.get(messageId)?.streamOperationId || null;
@@ -2399,12 +2436,15 @@ function projectStreamTerminal(messageId, finishReason, context, finalPayload = 
     clearOwnedTimeout(gateState?.islandGateTimer);
     if (gateState) gateState.islandGateTimer = null;
     const existing = terminalProjectingMessages.get(terminalKey);
-    if (existing) return existing.operationId === operationId ? existing.promise : Promise.resolve(null);
-    const entry = { operationId, runtimeKey: messageRuntimeKeys.get(terminalKey), promise: null };
+    if (existing) return existing.operationId === operationId
+        ? (modelOnly ? existing.model : existing.promise) : Promise.resolve(null);
+    let publishModel;
+    const model = new Promise(resolve => { publishModel = resolve; });
+    const entry = { operationId, runtimeKey: messageRuntimeKeys.get(terminalKey), promise: null, model };
     // 微任务启动确保锁与共享 Promise 在任何异步路径执行之前发布。
     entry.promise = Promise.resolve().then(() => {
         if (disposed || messageRuntimeKeys.get(terminalKey) !== entry.runtimeKey) return null;
-        return projectStreamTerminalInternal(messageId, finishReason, context, finalPayload);
+        return projectStreamTerminalInternal(messageId, finishReason, context, finalPayload, publishModel);
     }).finally(() => {
         // 导航早退、后处理失败也必须回收运行态；旧终态不得清理同 ID 的新重试。
         if (entry.runtimeKey && messageRuntimeKeys.get(terminalKey) === entry.runtimeKey) {
@@ -2413,7 +2453,11 @@ function projectStreamTerminal(messageId, finishReason, context, finalPayload = 
         if (terminalProjectingMessages.get(terminalKey) === entry) terminalProjectingMessages.delete(terminalKey);
     });
     terminalProjectingMessages.set(terminalKey, entry);
-    return entry.promise;
+    // Early model failures and stale operations also settle the model waiter.
+    entry.model = Promise.race([model, entry.promise]);
+    entry.model.catch(() => {});
+    trackAsyncOperation(entry.promise);
+    return modelOnly ? entry.model : entry.promise;
 }
 
 function discardStreamingMessage(messageId) {
@@ -2538,6 +2582,12 @@ function snapshotConversation(identity) {
 
 async function reconcileConversation(identity) {
     if (disposed) return Object.freeze([]);
+    for (const [id, context] of activeStreamingMessages) {
+        if (isMessageForCurrentView(context)) continue;
+        const state = streamSegmentStates.get(id);
+        if (state) parkPlayback(id, state);
+        viewContextCache.set(id, false);
+    }
     const snapshots = snapshotConversation(identity);
     // Capture object identities before yielding, including legacy producers
     // without operation IDs. Reconciliation is a reader, never an admission.
@@ -2588,7 +2638,8 @@ return Object.freeze({
     dispose,
     startStreamingMessage: (...args) => trackAsyncOperation(startStreamingMessage(...args)),
     appendStreamChunk,
-    projectStreamTerminal: (...args) => trackAsyncOperation(projectStreamTerminal(...args)),
+    projectStreamTerminal,
+    prepareStreamTerminal: (id, reason, context, payload) => projectStreamTerminal(id, reason, context, payload, true),
     discardStreamingMessage,
     getDiagnostics: getStreamDiagnostics,
     isMessageActive,
@@ -2597,6 +2648,7 @@ return Object.freeze({
     isStreamFrameParked,
     snapshotConversation,
     reconcileConversation: (...args) => trackAsyncOperation(reconcileConversation(...args)),
+    catchUpStreamFrame,
     isMessageInitialized: (messageId) => {
         // Check if message is being tracked by streamManager
         return messageInitializationStatus.has(messageId);

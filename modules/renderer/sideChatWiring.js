@@ -88,7 +88,7 @@ export function branchMetaToReopenArgs(meta) {
 
 export function createSideChatWiring({
     doc, win, chatAPI, chatRepository, chatManager, uiHelper, createRenderer,
-    selectedItemRef, topicIdRef, historyRef, getController
+    selectedItemRef, topicIdRef, historyRef, settingsRef = null, createCoreClient = undefined, getController
 }) {
     const notify = (message, type) => uiHelper?.showToastNotification?.(message, type);
     const previousSelectionEntry = win.openSideChatWithSelection;
@@ -446,23 +446,6 @@ export function createSideChatWiring({
             if (!res?.ok) throw new Error(res.message || '结晶状态更新失败');
             return res.metadata;
         },
-
-        async promptTitle(defaultLabel, hint = '') {
-            if (typeof uiHelper?.prompt === 'function') {
-                const result = await uiHelper.prompt({
-                    title: '为新分支命名',
-                    description: `这个盲点想探究什么？${hint ? ` ${hint}` : '（将作为拓扑轨上的分支名）'}`,
-                    placeholder: defaultLabel || '例如：阻抗匹配的微观机制',
-                    defaultValue: defaultLabel || '',
-                    confirmText: '开分支',
-                    cancelText: '取消',
-                    required: false
-                });
-                if (result?.cancelled || result?.canceled) return null;
-                return String(result?.value ?? result?.text ?? '').trim();
-            }
-            return String(defaultLabel || '').trim();
-        }
     };
 
     function branchLabelFallback(branchTitle, label) {
@@ -477,9 +460,18 @@ export function createSideChatWiring({
         chatCapabilities: {
             repository: chatRepository,
             createRenderer,
-            manager: chatManager,
             uiHelper,
             electronAPI: chatAPI,
+            createCoreClient,
+            getUserName: () => settingsRef?.get?.()?.userName,
+            // 标签不可见时不订阅核心的视图：忙不忙问主窗口那条视图，它带着全部话题进行中的回复
+            isTopicReplying: scope => win.chatCoreClient?.isReplying?.(scope) === true,
+            replyOfTopic: scope => win.chatCoreClient?.replyOf?.(scope) || null,
+            // 与主聊天同一个设置：发出后这段时间内按停止，连同提问撤回到输入框
+            getStopRetractMs: () => {
+                const seconds = Number(settingsRef?.get?.()?.stopRetractSeconds);
+                return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 3000;
+            },
             saveSideChatMetadata: (metadata) => saveSideChatMetadata({ electronAPI: chatAPI, metadata }),
             resolveAgentConfig: async (agentId) => {
                 const current = selectedItemRef.get();

@@ -1,8 +1,8 @@
-/* 预览生成时保留上一张图片，完成后整张替换。 */
+/* 长图显示实时排版的副本；生成 PNG 的预览保留上一张图片，完成后整张替换。 */
 .message-image-preview {
-    width: min(1040px, calc(100vw - 32px));
+    width: min(1160px, calc(100vw - 32px));
     max-width: none;
-    height: min(760px, calc(100dvh - 40px));
+    height: min(960px, calc(100dvh - 40px));
     max-height: none;
     margin: auto;
     padding: 0;
@@ -89,6 +89,7 @@
 .message-image-preview-bar .message-image-preview-group { margin-left: auto; }
 
 .message-image-preview-stage {
+    position: relative;
     display: flex;
     justify-content: center;
     align-items: flex-start;
@@ -112,6 +113,41 @@
 .message-image-preview-stage[data-zoom="actual"] img { max-width: none; }
 .message-image-preview-stage[data-state="updating"] img,
 .message-image-preview-stage[data-state="stale"] img { opacity: .45; }
+
+/* 实时排版的副本：由 iframe 缩放显示，外层裁到成图范围。 */
+.message-image-preview-live {
+    flex: none;
+    overflow: hidden;
+    box-shadow: 0 0 0 1px var(--border-color);
+}
+
+.message-image-preview-live[data-loading] { position: absolute; visibility: hidden; }
+
+.message-image-preview-live[data-transparent="true"] {
+    background: repeating-conic-gradient(color-mix(in srgb, var(--primary-text) 10%, transparent) 0 25%, transparent 0 50%) 0 0 / 16px 16px;
+}
+
+/* 指着的那张卡片：细框标出范围，按钮在图片右侧的空白处。 */
+.message-image-preview-stage.has-cards { padding-right: 124px; }
+
+.message-image-preview-pick {
+    position: absolute;
+    box-shadow: 0 0 0 1px var(--button-bg);
+    pointer-events: none;
+}
+
+.message-image-preview-pick > div {
+    position: sticky;
+    top: 12px;
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    width: 92px;
+    margin-left: calc(100% + 24px);
+    pointer-events: auto;
+}
+
+.message-image-preview-pick button { background: var(--secondary-bg); }
 
 .message-image-preview-idle {
     display: flex;
@@ -266,6 +302,98 @@
 }
 
 .message-image-preview input { accent-color: var(--button-bg); }
+
+/* 模板分页：页码、两侧邻页（仅适应窗口时显示，点击翻页）、比例示意图与输出像素。 */
+.message-image-preview-pager {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+}
+
+.message-image-preview-pager button {
+    min-width: 26px;
+    padding: 0 6px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--primary-text);
+    font: inherit;
+    cursor: pointer;
+}
+
+.message-image-preview-stage.is-paged[data-zoom="fit"] { gap: 16px; }
+.message-image-preview-stage.is-paged[data-zoom="fit"] > img { max-width: 60%; }
+
+.message-image-preview-neighbor {
+    flex: 0 1 18%;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+    opacity: .4;
+}
+
+.message-image-preview-neighbor[data-turn="-1"] {
+    order: -1;
+    mask-image: linear-gradient(to left, #000 40%, transparent);
+}
+
+.message-image-preview-neighbor[data-turn="1"] { mask-image: linear-gradient(to right, #000 40%, transparent); }
+.message-image-preview-neighbor img { display: block; width: 100%; height: auto; }
+.message-image-preview-neighbor.is-empty { visibility: hidden; }
+.message-image-preview-neighbor:not(:disabled):hover { opacity: .65; }
+.message-image-preview-stage[data-zoom="actual"] > .message-image-preview-neighbor { display: none; }
+
+.message-image-preview-ratios {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.message-image-preview-ratios button {
+    display: grid;
+    justify-items: center;
+    gap: 2px;
+    padding: 6px 4px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--primary-text);
+    font: inherit;
+    cursor: pointer;
+}
+
+.message-image-preview-ratios button[aria-pressed="true"] {
+    border-color: var(--button-bg);
+    background: color-mix(in srgb, var(--button-bg) 15%, transparent);
+}
+
+.message-image-preview-ratios svg {
+    width: 40px;
+    height: 32px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+}
+
+.message-image-preview-ratios span {
+    display: grid;
+    justify-items: center;
+    font-size: 12px;
+}
+
+.message-image-preview-ratios small {
+    color: var(--secondary-text);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+.message-image-preview-card-title {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
 
 @media (width <= 620px) {
     .message-image-preview {

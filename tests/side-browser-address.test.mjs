@@ -224,7 +224,9 @@ test('the more menu is keyboard reachable: focus moves in, arrows move, Escape a
         assert.equal(more.getAttribute('aria-expanded'), 'true');
         assert.equal(doc.activeElement.getAttribute('data-action'), 'open-external', 'focus moves into the menu');
         key('ArrowDown');
-        assert.equal(doc.activeElement.getAttribute('data-action'), 'clear-data', 'disabled devtools item is skipped');
+        assert.equal(doc.activeElement.getAttribute('data-action'), 'toggle-width', 'disabled devtools item is skipped');
+        key('ArrowDown');
+        assert.equal(doc.activeElement.getAttribute('data-action'), 'clear-data');
         key('ArrowDown');
         assert.equal(doc.activeElement.getAttribute('data-action'), 'open-external');
         key('Escape');
@@ -237,6 +239,12 @@ test('the more menu is keyboard reachable: focus moves in, arrows move, Escape a
         assert.equal(doc.activeElement, more);
         assert.equal(more.getAttribute('aria-expanded'), 'false');
 
+        const width = menu.querySelector('[data-action="toggle-width"]');
+        for (const expected of [true, false]) {
+            more.click();
+            width.click();
+            assert.equal(doc.querySelector('.side-browser-container').classList.contains('is-news-compact'), expected);
+        }
         more.click();
         const clearItem = menu.querySelector('[data-action="clear-data"]');
         const confirmBox = menu.querySelector('.side-browser-clear-confirm');
@@ -247,6 +255,7 @@ test('the more menu is keyboard reachable: focus moves in, arrows move, Escape a
         clearItem.click();
         assert.equal(menu.hidden, false);
         assert.equal(confirmBox.hidden, false);
+        assert.equal(width.hidden, true);
         assert.equal(clearedCount, 0, 'does not clear before confirmation');
         assert.match(confirmDesc.textContent, /将清理：.*Service Worker/);
         assert.match(confirmDesc.textContent, /将保留：.*Cookies/);
@@ -395,4 +404,40 @@ test('configurable search engines: resolveBrowserAddress, UI cycle button persis
     handle.dispose();
     handle2.dispose();
     dom.window.close();
+});
+
+test('share menu delivers Markdown for the current webview once', async () => {
+    const { JSDOM } = await import('jsdom');
+    const { createBrowserSideProvider } = await import('../modules/ui-system/side-pane/browserSideProvider.js');
+    const { window } = new JSDOM('<div id="view"></div>');
+    const doc = window.document;
+    let finish;
+    const calls = [];
+    const delivered = [];
+    const provider = createBrowserSideProvider({
+        document: doc,
+        api: {
+            browserRegisterTarget: async () => ({ success: true, data: { webContentsId: 7 } }),
+            browserShareContent: (...args) => { calls.push(args); return new Promise(resolve => { finish = resolve; }); },
+        },
+        createShareDelivery: () => text => { delivered.push(text); return true; },
+    });
+    const handle = await provider.mountTab({ id: 'browser:1', payload: { url: 'https://example.com/' } }, doc.querySelector('#view'));
+    try {
+        const button = doc.querySelector('[data-action="share-content"]');
+        assert.equal(button.disabled, true);
+        const guest = doc.querySelector('webview');
+        Object.assign(guest, { getWebContentsId: () => 7, canGoBack: () => false, canGoForward: () => false });
+        guest.dispatchEvent(new window.Event('dom-ready'));
+        assert.equal(button.disabled, false);
+        button.click();
+        button.click();
+        assert.equal(button.disabled, true);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(calls, [['browser:1', 7]]);
+        finish({ success: true, data: '# 正文\n\n文稿' });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(delivered, ['# 正文\n\n文稿']);
+        assert.equal(button.disabled, false);
+    } finally { handle.dispose(); window.close(); }
 });

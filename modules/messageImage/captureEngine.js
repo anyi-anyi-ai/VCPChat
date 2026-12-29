@@ -6,7 +6,10 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { stitchBitmaps, MAX_PIXELS } = require('./stitch');
+const { placeBitmaps, stitchBitmaps, MAX_PIXELS } = require('./stitch');
+const { fitMediaToPage, measureBreaks, planPages } = require('./pagePlan');
+const { cardBlocks, ISLAND, TITLE } = require('./cardBlocks.mjs');
+const { CAPTURE_FUNCTIONS } = require('./captureDocument.mjs');
 
 const SLICE = 16000;
 const GAP = 8;
@@ -15,6 +18,8 @@ const DEFAULT_IDLE_MS = 30_000;
 const DEFAULT_JOB_MS = 30_000;
 const MAX_ITEMS = 500;
 const MAX_SCALE = 2;
+const MAX_PAGE_SCALE = 6; // 模板分页和按字号排版由输出像素宽决定倍率，字越大排版越窄、倍率越高
+const MAX_PAGE_SIDE = 4096;
 
 function clampInt(value, min, max, fallback = 0) {
     const parsed = Math.round(Number(value));
@@ -22,10 +27,18 @@ function clampInt(value, min, max, fallback = 0) {
     return Math.max(min, Math.min(max, parsed));
 }
 
-function normalizeScale(rawScale) {
+function normalizeScale(rawScale, max = MAX_SCALE) {
     const parsed = Number(rawScale);
     if (!Number.isFinite(parsed)) return 1;
-    return Math.round(Math.min(MAX_SCALE, Math.max(1, parsed)) * 100) / 100;
+    return Math.round(Math.min(max, Math.max(1, parsed)) * 100) / 100;
+}
+
+function readPage(page) {
+    if (!page || typeof page !== 'object') return null;
+    const width = clampInt(page.width, 0, MAX_PAGE_SIDE, 0);
+    const height = clampInt(page.height, 0, MAX_PAGE_SIDE, 0);
+    if (width < 64 || height < 64) throw new Error('页面尺寸无效。');
+    return { width, height };
 }
 
 function gcd(a, b) {
@@ -61,7 +74,21 @@ function headSignature(headNodes, baseHref) {
     return hash.digest('hex');
 }
 
-function buildInjectScript(payload, background, { padCss = 0 } = {}) {
+// 排版选项（arrangeCapture 的参数）。
+function readLayout(payload, background) {
+    const layout = payload.layout && typeof payload.layout === 'object' ? payload.layout : {};
+    return {
+        widths: payload.items.map((item) => Number(item?.width) || 0),
+        fontSize: clampInt(layout.fontSize, 0, 64, 0),
+        pad: clampInt(payload.pad, 0, 200, 0),
+        stretch: layout.stretch === true,
+        omitted: Array.isArray(layout.omitted) ? layout.omitted.filter(Number.isInteger) : [],
+        transparent: layout.transparent === true,
+        background,
+    };
+}
+
+function buildInjectScript(payload, background, { padCss = 0, pageCapacity = 0 } = {}) {
     const headNodes = Array.isArray(payload.headNodes) ? payload.headNodes : [];
     const baseHref = String(payload.baseHref || '');
     const serialized = JSON.stringify({
@@ -75,130 +102,33 @@ function buildInjectScript(payload, background, { padCss = 0 } = {}) {
         bgCss: `rgb(${background[0]}, ${background[1]}, ${background[2]})`,
         gap: clampInt(payload.gap, 0, 200, GAP),
         padCss: Number(padCss) > 0 ? Number(padCss) : 0,
+        fit: (Array.isArray(payload.items) ? payload.items : []).map((item) => item?.fit === true),
+        layout: readLayout(payload, background),
+        pageCapacity: Number(pageCapacity) > 0 ? Math.floor(Number(pageCapacity)) : 0,
     });
 
     return `(async () => {
         const data = ${serialized};
-        const resetAttrs = (el, pairs) => {
-            for (const attr of [...el.attributes]) {
-                if (attr.name !== 'lang') el.removeAttribute(attr.name);
-            }
-            for (const [name, value] of pairs) {
-                if (!name || String(name).toLowerCase().startsWith('on')) continue;
-                try { el.setAttribute(name, value); } catch {}
-            }
-        };
+        ${CAPTURE_FUNCTIONS.map(String).join('\n')}
+        const ISLAND = ${JSON.stringify(ISLAND)};
+        const TITLE = ${JSON.stringify(TITLE)};
+        ${cardBlocks.toString()}
+        ${measureBreaks.toString()}
+        ${fitMediaToPage.toString()}
+        const { targets, links } = mountCapture(document, data);
+        if (!targets.length) return [];
+        const layout = arrangeCapture(targets, data.layout);
+        await settleCapture(document, targets, links);
+        if (data.layout.fontSize || data.layout.transparent) Object.assign(layout, arrangeCapture(targets, data.layout, layout));
+        if (data.pageCapacity) fitMediaToPage(targets, data.pageCapacity);
 
-        const linkPromises = [];
-        if (window.__vcpHeadSig !== data.headSig) {
-            for (const node of [...document.head.children]) {
-                if (node.tagName === 'META') continue;
-                node.remove();
-            }
-            if (data.baseHref) {
-                const base = document.createElement('base');
-                base.href = data.baseHref;
-                document.head.append(base);
-            }
-            for (const entry of data.headNodes) {
-                if (entry?.type === 'link' && entry.href) {
-                    const link = document.createElement('link');
-                    link.rel = 'stylesheet';
-                    link.href = entry.href;
-                    linkPromises.push(new Promise((resolve) => {
-                        const timer = setTimeout(resolve, 2500);
-                        link.onload = link.onerror = () => { clearTimeout(timer); resolve(); };
-                    }));
-                    document.head.append(link);
-                } else if (entry?.type === 'style' && typeof entry.text === 'string') {
-                    const style = document.createElement('style');
-                    if (entry.id) style.id = entry.id;
-                    style.textContent = entry.text;
-                    document.head.append(style);
-                }
-            }
-            window.__vcpHeadSig = data.headSig;
-        }
-
-        let overrideStyle = document.getElementById('vcp-message-image-capture-overrides');
-        if (!overrideStyle) {
-            overrideStyle = document.createElement('style');
-            overrideStyle.id = 'vcp-message-image-capture-overrides';
-            document.head.append(overrideStyle);
-        }
-        overrideStyle.textContent = [
-            'html, body { display: block !important; margin: 0 !important; padding: 0 !important; width: auto !important; height: auto !important; min-height: 0 !important; max-height: none !important; overflow: visible !important; background-image: none !important; background-color: ' + data.bgCss + ' !important; }',
-            '.chat-messages-container, #chatMessages, [data-message-image-ancestor] { display: flex !important; flex-direction: column !important; align-items: flex-start !important; position: static !important; width: auto !important; max-width: none !important; min-width: 0 !important; height: auto !important; min-height: 0 !important; max-height: none !important; overflow: visible !important; margin: 0 !important; padding: 0 !important; gap: 0 !important; background: transparent !important; background-image: none !important; border: none !important; box-shadow: none !important; }',
-            '#chatMessages[data-message-image-pad] { padding: ' + data.padCss + 'px !important; }',
-            '.chat-messages::before { display: none !important; content: none !important; }',
-            '*, *::before, *::after { animation: none !important; transition: none !important; scrollbar-width: none !important; }',
-            '*::-webkit-scrollbar { display: none !important; }',
-        ].join('\\n');
-
-        resetAttrs(document.documentElement, data.htmlAttrs);
-        resetAttrs(document.body, data.bodyAttrs);
-        document.body.replaceChildren();
-
-        let parent = document.body;
-        for (const ancestor of data.ancestors) {
-            const tag = /^[a-z][a-z0-9-]*$/i.test(ancestor?.tag || '') ? ancestor.tag : 'div';
-            const el = document.createElement(tag);
-            for (const [name, value] of (ancestor?.attrs || [])) {
-                if (!name || String(name).toLowerCase().startsWith('on')) continue;
-                try { el.setAttribute(name, value); } catch {}
-            }
-            if (el.id === 'chatMessages') {
-                el.classList.remove('message-image-picking');
-                if (data.padCss > 0) el.setAttribute('data-message-image-pad', '');
-            }
-            el.setAttribute('data-message-image-ancestor', '');
-            parent.append(el);
-            parent = el;
-        }
-        if (data.padCss > 0 && !data.ancestors.length) {
-            parent.style.setProperty('padding', data.padCss + 'px', 'important');
-        }
-
-        const targets = [];
-        for (const item of data.items) {
-            const tpl = document.createElement('template');
-            tpl.innerHTML = String(item?.html || '');
-            const el = tpl.content.firstElementChild;
-            if (!el) continue;
-            el.setAttribute('data-message-image-target', String(targets.length));
-            parent.append(el);
-            targets.push(el);
-        }
-
-        if (linkPromises.length) await Promise.all(linkPromises);
-        if (document.fonts?.ready) {
-            await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 2000))]);
-        }
-        const imgs = [...parent.querySelectorAll('img')].filter((img) => img.getClientRects().length > 0);
-        await Promise.all(imgs.map((img) => {
-            img.loading = 'eager';
-            return Promise.race([img.decode().catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
-        }));
-
-        // 把每条消息的垂直起点对齐到整数 CSS 像素。
-        for (let i = 0; i < targets.length; i += 1) {
-            const el = targets[i];
-            const rect = el.getBoundingClientRect();
-            const snapBottom = Math.ceil(rect.bottom) - rect.bottom;
-            el.style.setProperty('margin-bottom', (snapBottom + data.gap) + 'px', 'important');
-        }
-
+        snapCapture(targets, data.gap);
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-
-        return targets.map((el) => {
-            const rect = el.getBoundingClientRect();
-            return {
-                x: rect.left + window.scrollX,
-                y: rect.top + window.scrollY,
-                width: rect.width,
-                height: rect.height,
-            };
-        });
+        return captureRects(targets, data.fit).map((rect, i) => ({
+            ...rect,
+            alpha: layout.alpha,
+            ...(data.pageCapacity ? { breaks: measureBreaks(targets[i]) } : {}),
+        }));
     })()`;
 }
 
@@ -324,6 +254,46 @@ function createCaptureEngine({
         return true;
     }
 
+    async function screenshotRaw(dbg, signal, clip) {
+        signal.throwIfAborted();
+        const shot = await dbg.sendCommand('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip });
+        signal.throwIfAborted();
+        return Buffer.from(shot.data, 'base64');
+    }
+
+    // 每页由若干段拼成：每段按该页的缩放截取（倍率 × 缩放），水平居中贴到页面宽度的底板上。
+    // 页高按实际内容，不补页底空白；两条消息之间留 gap，页与页的交界处不留。
+    async function capturePages({ clips, rects, page, pageCapacity, scale, gap, background, screenshot, signal }) {
+        if (!(pageCapacity > 0)) throw new Error('页面高度无效。');
+        const plan = planPages(clips.map((clip, i) => ({ height: clip.height, breaks: rects[i].breaks })), pageCapacity, { gap });
+        const pngs = [];
+        let total = 0;
+        for (const { zoom, height, pieces } of plan) {
+            const ratio = scale * zoom;
+            const parts = [];
+            for (const piece of pieces) {
+                const clip = clips[piece.item];
+                const bytes = await screenshot({ ...clip, y: clip.y + piece.top, height: piece.bottom - piece.top, scale: zoom });
+                const image = nativeImage.createFromBuffer(bytes);
+                if (image.isEmpty()) throw new Error('有一页没画出来。');
+                const size = image.getSize();
+                parts.push({
+                    width: size.width, height: size.height, data: image.toBitmap(),
+                    x: Math.max(0, Math.round((page.width - size.width) / 2)), y: Math.round(piece.offset * ratio),
+                });
+            }
+            signal.throwIfAborted();
+            const placed = placeBitmaps(parts, {
+                width: page.width, height: Math.min(page.height, Math.ceil(height * ratio)), background,
+            });
+            const png = nativeImage.createFromBitmap(placed.data, { width: placed.width, height: placed.height }).toPNG();
+            total += png.length;
+            if (total > 128 * 1024 * 1024) throw new Error('分页图片合计超过 128 MB，请减少消息。');
+            pngs.push(png);
+        }
+        return pngs;
+    }
+
     async function runCapture(payload, signal) {
         const tStart = Date.now();
         signal.throwIfAborted();
@@ -332,8 +302,9 @@ function createCaptureEngine({
             throw new Error(`一次请选择 1 至 ${MAX_ITEMS} 条消息。`);
         }
 
-        const scale = normalizeScale(payload.scale);
-        const pad = clampInt(payload.pad, 0, 200, 0);
+        const page = readPage(payload.page);
+        const scale = normalizeScale(payload.scale, page || payload.layout?.fontSize ? MAX_PAGE_SCALE : MAX_SCALE);
+        const pad = page ? 0 : clampInt(payload.pad, 0, 200, 0);
         const gap = clampInt(payload.gap, 0, 200, GAP);
         const padPx = Math.round(pad * scale);
         const gapPx = Math.round(gap * scale);
@@ -365,13 +336,19 @@ function createCaptureEngine({
             const tMetrics = Date.now();
             signal.throwIfAborted();
 
-            const rects = await targetWin.webContents.executeJavaScript(buildInjectScript(payload, background, { padCss }));
+            const pageCapacity = page ? Math.floor(page.height / scale) : 0;
+            const rects = await targetWin.webContents.executeJavaScript(buildInjectScript(payload, background, { padCss, pageCapacity }));
             const tInject = Date.now();
             signal.throwIfAborted();
 
             if (!Array.isArray(rects) || rects.length !== items.length) {
                 throw new Error('有一条消息没有内容可画。');
             }
+
+            // 透明背景只在需要时打开，其余情况截图底色不变。
+            const alpha = Number.isFinite(rects[0].alpha) ? rects[0].alpha : 1;
+            const base = [...background, Math.round(alpha * 255)];
+            if (alpha < 1) await dbg.sendCommand('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } });
 
             // Both paths crop the same box. A single item includes padding in the
             // Chromium clip even when tiled; rounding each padding edge separately
@@ -390,6 +367,7 @@ function createCaptureEngine({
                     scale: 1,
                 };
             });
+            if (page) return await capturePages({ clips, rects, page, pageCapacity, scale, gap, background: base, screenshot: (clip) => screenshotRaw(dbg, signal, clip), signal });
             const stitchPad = items.length === 1 ? 0 : padPx;
             const maxW = Math.max(...clips.map((clip) => Math.ceil(clip.width * scale)));
             const totalH = clips.reduce((sum, clip) => sum + Math.ceil(clip.height * scale), 0);
@@ -454,7 +432,7 @@ function createCaptureEngine({
 
             signal.throwIfAborted();
             const tShots = Date.now();
-            const stitched = stitchBitmaps(parts, { pad: stitchPad, gap: gapPx, gaps, background });
+            const stitched = stitchBitmaps(parts, { pad: stitchPad, gap: gapPx, gaps, background: base });
             const png = nativeImage.createFromBitmap(stitched.data, { width: stitched.width, height: stitched.height }).toPNG();
             if (process.env.VCPCHAT_MSGIMG_PROFILE === '1') {
                 const tEnd = Date.now();

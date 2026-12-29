@@ -4,6 +4,7 @@ export {
     buildDefaultMessageContent, buildModelConfig, normalizeContentParts, updateFirstTextPart,
 } from './chatContextPipeline.js';
 
+// 只剩学术任务（modules/scholar/taskDispatch.js）用它组装一次性请求；聊天回复的请求由聊天核心组装。
 export function createSingleChatRequestOrchestrator({ electronAPI, tavernEngine = null } = {}) {
     if (!electronAPI) throw new Error('SingleChatRequestOrchestrator requires electronAPI');
     async function buildRequest(options) {

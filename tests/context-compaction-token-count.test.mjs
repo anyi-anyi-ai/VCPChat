@@ -7,7 +7,6 @@ import {
 } from '../modules/chat/contextCompactionService.js';
 import { COMPACTION_KIND } from '../modules/chat/contextCompactionState.js';
 import { createStreamTransientHistory, normalizeContextUsage } from '../modules/chat/streamTransientHistory.js';
-import { createVcpStreamBridge } from '../modules/chat/vcpStreamBridge.js';
 
 const checkpoint = text => ({
     id: 'cp', role: 'user', content: '',
@@ -136,19 +135,6 @@ test('finalized stream messages record provider usage and drop a previous one', 
     assert.equal(Object.hasOwn(current[1], 'contextUsage'), true);
 });
 
-test('the stream bridge carries end-event usage into the terminal', async () => {
-    const persisted = [];
-    const bridge = createVcpStreamBridge({
-        createConsumer: () => ({ persist: value => { persisted.push(value.terminal); return null; } }),
-    });
-    const context = { agentId: 'x', topicId: 't' };
-    bridge.accept({ type: 'start', messageId: 'm', context });
-    bridge.accept({ type: 'end', messageId: 'm', context, usage: { inputTokens: 88 } });
-    for (let i = 0; i < 20 && !persisted.length; i++) await new Promise(resolve => setTimeout(resolve, 5));
-    assert.deepEqual(persisted[0]?.usage, { inputTokens: 88 });
-    await bridge.dispose();
-});
-
 test('sends outside the full preflight are refused when the measured context exceeds the limit', async () => {
     const { assertContextWithinLimit } = await import('../modules/chat/contextCompactionService.js');
     const history = [
@@ -159,26 +145,6 @@ test('sends outside the full preflight are refused when the measured context exc
     assert.throws(() => assertContextWithinLimit(history, { contextTokenLimit: 1000 }, 'y'.repeat(600)), /估算 1101 token，超过上限 1000/);
     // 没有设置上限时不检查。
     assert.doesNotThrow(() => assertContextWithinLimit(history, {}, 'y'.repeat(60000)));
-});
-
-test('the send preflight counts server-side overhead known from provider usage', async () => {
-    const { preflightContextSend } = await import('../modules/chat/contextCompactionService.js');
-    const electronAPI = {};
-    const history = [
-        { id: 'u1', role: 'user', content: 'abc' },
-        { id: 'a1', role: 'assistant', content: 'ok', contextUsage: { inputTokens: 5000, prefixEstimate: 1 } },
-    ];
-    const pendingMessage = { id: 'u2', role: 'user', content: 'next' };
-    const run = (contextTokenLimit, extra = {}) => preflightContextSend({
-        electronAPI, agentConfig: { contextTokenLimit, systemPrompt: 'sys', ...extra }, context: { agentId: 'x', topicId: 't' },
-        history, pendingMessage,
-    });
-    // 客户端能看到的文本只有十几个 token，但上一轮上游实际收到了 5000。
-    assert.equal((await run(100000)).tokens >= 5000, true);
-    // 不可压缩的部分已经超过上限：直接报错，不白白发起压缩。
-    await assert.rejects(run(4000), /超过上限 4000/);
-    // 设了消息窗口时只发送部分历史，整段话题的用量基准不适用。
-    assert.ok((await run(4000, { contextMessageWindowSize: 1 })).tokens < 100);
 });
 
 test('message window: the hard check measures only the messages that will be sent', async () => {
@@ -237,4 +203,67 @@ test('a request refused for exceeding the context limit is an error, a tool loop
     assert.equal(refusal.message, '本次请求展开后估算 10 token，超过上下文上限 5，未发送给模型。');
     assert.equal(chatResponseError(chunk('tool_loop')), null);
     assert.equal(chatResponseError({ choices: [{ delta: { content: 'hi' } }] }), null);
+});
+test('hidden tool results and hidden attachments are excluded while non-hidden blocks stay intact (with Invalid-Case)', () => {
+    const hiddenBlock = `[[VCP调用结果信息汇总: [HIDDEN]\n- 工具名称: Read\n- 返回内容: ${'密'.repeat(900)}\nVCP调用结果结束]]`;
+    const visibleMsg = { id: 'a1', role: 'assistant', content: `前言\n${hiddenBlock}\n结论` };
+    assert.equal(measureContextTokens([visibleMsg], '').total, estimateTextTokens('前言\n\n结论'));
+    // Invalid-Case: non-hidden tool result block must never be stripped from token estimation.
+    const unhiddenBlock = `[[VCP调用结果信息汇总:\n- 工具名称: Read\n- 返回内容: ${'明'.repeat(900)}\nVCP调用结果结束]]`;
+    assert.ok(measureContextTokens([{ id: 'a2', role: 'assistant', content: unhiddenBlock }], '').total > 600);
+    const withHiddenAtt = {
+        id: 'u1', role: 'user', content: 'hello',
+        attachments: [
+            { name: 'secret.png', type: 'image/png', hiddenInContext: true, _fileManagerData: { extractedText: '隐'.repeat(600) } },
+            { name: 'open.txt', _fileManagerData: { extractedText: 'abcdef' } },
+        ],
+    };
+    assert.equal(measureContextTokens([withHiddenAtt], '').total, estimateTextTokens('helloopen.txtabcdef'));
+    const allHiddenUser = {
+        id: 'u2', role: 'user', content: '',
+        attachments: [{ name: 'only.png', type: 'image/png', hiddenInContext: true }],
+    };
+    assert.equal(measureContextTokens([allHiddenUser], '').total, estimateTextTokens('(用户消息中的附件已从上下文隐藏)'));
+});
+
+test('scaled anchor branch preserves verified fixed overhead', () => {
+    const sys = '系'.repeat(150); // 100 tokens
+    const history = [
+        { id: 'u1', role: 'user', content: 'x'.repeat(2100) }, // 700 est
+        { id: 'a1', role: 'assistant', content: 'ok', contextUsage: { inputTokens: 300, prefixEstimate: 700 } },
+    ];
+    const measured = measureContextTokens(history, sys);
+    assert.equal(measured.fixed, 100);
+    assert.equal(measured.total, 300 + 1);
+    const shrunk = [{ id: 'u1', role: 'user', content: 'x'.repeat(1050) }, history[1]];
+    assert.equal(measureContextTokens(shrunk, sys).total, 100 + 100 + 1);
+});
+
+test('reused history reflects in-place edits, nested mutations and provider prefix corrections', () => {
+    const first = { id: 'u', role: 'user', content: 'abcdef', attachments: [] };
+    const reply = { id: 'a', role: 'assistant', content: 'ok',
+        contextUsage: { inputTokens: 100, prefixEstimate: 2 } };
+    const history = [first, reply];
+    const verify = () => assert.deepEqual(measureContextTokens(history), measureContextTokens(structuredClone(history)));
+    assert.equal(measureContextTokens(history).total, 101);
+    first.content = '一二三四五六';
+    assert.equal(measureContextTokens(history).total, 103);
+    first.attachments.push({ name: 'scan', type: 'image/png' });
+    verify();
+    first.attachments[0].hiddenInContext = true;
+    verify();
+    first.attachments.pop();
+    reply.assistantSegments = [{ tool_calls: [{ name: 'read' }] }];
+    verify();
+    reply.assistantSegments[0].tool_calls[0].name = 'a much longer call';
+    verify();
+    first.contextCompaction = checkpoint('a newly inserted checkpoint').contextCompaction;
+    verify();
+    delete first.contextCompaction;
+    first.content = [{ type: 'text', text: 'a' }];
+    verify();
+    first.content[0].text = 'changed in place';
+    verify();
+    history.shift();
+    verify();
 });

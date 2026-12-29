@@ -48,9 +48,13 @@ export function createRenderDependencies(input = {}) {
     const messageCommands = Object.freeze({
         processFilesData: providedMessageCommands.processFilesData || null,
         addAttachmentsToMessage: providedMessageCommands.addAttachmentsToMessage || null,
+        insertAttachmentsToMessage: providedMessageCommands.insertAttachmentsToMessage || null,
+        transferAttachmentBetweenMessages: providedMessageCommands.transferAttachmentBetweenMessages || null,
+        isMessageAttachmentLocked: providedMessageCommands.isMessageAttachmentLocked || null,
         removeAttachmentFromMessage: providedMessageCommands.removeAttachmentFromMessage || null,
         toggleAttachmentVisibilityInMessage: providedMessageCommands.toggleAttachmentVisibilityInMessage || null,
         replaceAttachmentInMessage: providedMessageCommands.replaceAttachmentInMessage || null,
+        reorderAttachmentsInMessage: providedMessageCommands.reorderAttachmentsInMessage || null,
         syncNextUiEmptyStateWithMessages: providedMessageCommands.syncNextUiEmptyStateWithMessages || null,
         handleSendMessage: providedMessageCommands.handleSendMessage || null,
         updateSendButtonState: providedMessageCommands.updateSendButtonState || null,
@@ -78,6 +82,7 @@ export function createRenderDependencies(input = {}) {
         flowlockProtocol: input.flowlockProtocol || null,
 
         // Flat aliases are temporary D4 migration adapters, not public globals.
+        hljs: input.hljs || ownerWindow?.hljs || null,
         chatMessagesDiv: root,
         currentChatHistoryRef: state.history,
         currentSelectedItemRef: state.selection,

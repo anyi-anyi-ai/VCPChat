@@ -45,12 +45,21 @@ function attachTimestampMetadata(vcpMessage, historyMessage) {
         return vcpMessage;
     }
 
+    const isPluginIntent = historyMessage.role === 'assistant'
+        && historyMessage._metadata?.isPluginIntent === true;
+    const rawSpeakerName = historyMessage._metadata?.speaker_name;
+    const speakerName = typeof rawSpeakerName === 'string' && rawSpeakerName.trim()
+        ? rawSpeakerName
+        : null;
+
     return {
         ...vcpMessage,
         __vcpchatTimestampMeta: {
             messageId: historyMessage.id,
             role: historyMessage.role,
             timestamp: historyMessage.timestamp,
+            // 条件展开，保持普通消息 __vcpchatTimestampMeta 仅含 3 个基础键。
+            ...(isPluginIntent ? { isPluginIntent: true, ...(speakerName ? { speakerName } : {}) } : {}),
         },
     };
 }
@@ -311,9 +320,11 @@ async function buildDefaultMessageContent({ message, electronAPI, includeAttachm
     if (parts.length === 0 && message?.role === 'user') {
         parts.push({
             type: 'text',
-            text: allAttachmentsHidden
-                ? '(用户消息中的附件已从上下文隐藏)'
-                : '(用户发送了附件，但无文本或可内联内容)',
+            text: attachments.length === 0
+                ? '(空消息)'
+                : (allAttachmentsHidden
+                    ? '(用户消息中的附件已从上下文隐藏)'
+                    : '(用户发送了附件，但无文本或可内联内容)'),
         });
     }
     return parts;

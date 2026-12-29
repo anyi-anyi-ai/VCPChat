@@ -10,6 +10,8 @@ import { stripToolBatches, collectToolBatchRanges } from './renderer/toolBatchRe
 import { splitToolBatchDomains, transformToolBatchText, composeToolBatchHtml } from './renderer/toolBatchDomains.js';
 import { isContextCheckpoint } from './chat/contextCompactionState.js';
 import { createProjectForgeTopicSurface } from './renderer/projectForgeTopicSurface.js';
+import { applyMessageFloor, computeFloorMap, projectFloorNumbers } from './renderer/floorProjection.js';
+import { createMessageSummaryViewer } from './renderer/messageSummaryViewer.js';
 import { avatarColorCache, getDominantAvatarColor } from './renderer/colorUtils.js';
 import { createImageHandler } from './renderer/imageHandler.js';
 import { prepareChatMediaHtml, cleanupChatMedia } from './renderer/mediaLifecycle.js';
@@ -24,13 +26,26 @@ import {
     repairMermaidDiagram,
 } from './renderer/peleRepair.js';
 import { applyMarkdownPolicy, hasOnlyMarkdownPolicyTokenizer, markdownWorkerOptions } from './renderer/markdownPolicy.js';
-import { createContentPipeline, PIPELINE_MODES } from './renderer/contentPipeline.js';
+import { parseMarkdownWithInlineTagGuard } from './renderer/inlineCodeTagGuard.js';
+import { createContentPipeline, findInterruptNotice, PIPELINE_MODES } from './renderer/contentPipeline.js';
 import { createContentRuntime } from './chat/contentRuntime.js';
 import { createMermaidPlaceholderTransform } from './chat/contentTransforms.js';
 import { transformChartReferences } from './chat/chartEmbedTransform.js';
 import { createChartEmbedHost } from './renderer/chartEmbedHost.js';
 import { createChatDomRenderer } from './chat/chatDomRenderer.js';
 import { createRenderDependencies } from './renderer/renderDependencies.js';
+import {
+    mountAttachmentSortable,
+    ensureAttachmentClientEditUid,
+    toMessageAttachment,
+    cloneAttachmentForCopy,
+} from './renderer/attachmentSortable.js';
+import { getSharedAttachmentTransferCoordinator } from './renderer/attachmentTransferCoordinator.js';
+import {
+    carriesExternalFiles,
+    ingestDroppedFiles,
+    ingestPastedClipboard,
+} from './renderer/attachmentIngestPipeline.js';
 import { createRenderSessionAuthority } from './renderer/renderSessionAuthority.js';
 import { createSurfaceTaskOwner } from './renderer/surfaceTaskOwner.js';
 import {
@@ -45,6 +60,9 @@ import {
     collectClosedToolResultRanges,
     isToolResultHidden,
     setToolResultHidden,
+    setAllToolResultsHidden,
+    applyTextReplacementsToAssistantSegments,
+    inspectMessageContextVisibility as inspectRawMessageContextVisibility,
 } from './renderer/toolResultRegions.js';
 import { createToolPresentation } from './renderer/toolPresentation.js';
 import {
@@ -73,6 +91,12 @@ const visibilityOptimizer = options.visibilityOptimizer || createVisibilityOptim
 
 const streamManager = options.streamManager;
 if (!streamManager) throw new TypeError('MessageRenderer requires an owned StreamProjection');
+const subscribeHistoryChange = typeof options.subscribeHistoryChange === 'function'
+    ? options.subscribeHistoryChange
+    : null;
+const floorProjectionEnabled = Boolean(subscribeHistoryChange);
+let floorSyncGeneration = 0;
+let floorSyncScheduled = false;
 const emoticonUrlFixer = options.emoticonUrlFixer || createEmoticonUrlFixer();
 const contentProcessor = options.contentProcessor || createContentProcessor();
 const contextMenu = options.contextMenu || createMessageContextMenu();
@@ -261,7 +285,7 @@ function mountLazyTool(block, expanded) {
         const template = body.ownerDocument.createElement('template');
         template.innerHTML = renderToolResultBlock(entry.raw, entry.ordinal, false);
         const rendered = template.content.querySelector('.vcp-tool-result-collapsible-content');
-        imageHandler.setContentAndProcessImages(body, rendered?.innerHTML || '', block.closest('.message-item')?.dataset.messageId);
+        setContentAndProcessImages(body, rendered?.innerHTML || '', block.closest('.message-item')?.dataset.messageId);
         contentProcessor.processRenderedContent(body, mainRendererReferences.globalSettingsRef.get());
     }
     body.dataset.vcpLazyMounted = 'true';
@@ -278,7 +302,7 @@ function releaseLazyTools(root, incomingHtml = '') {
 
 // Cache inert HTML templates + lazy tool descriptors, never DOM / postprocessing /
 // message objects. Runtime registrations are regenerated on every cache hit.
-const RENDER_PIPELINE_VERSION = '2026-12-11-inline-dollar-v5';
+const RENDER_PIPELINE_VERSION = '2026-12-17-tcr-summary-chip-v6';
 const DEFAULT_RENDER_HTML_CACHE_MAX_BYTES = 20 * 1024 * 1024;
 const DEFAULT_RENDER_HTML_CACHE_MAX_ENTRIES = 500;
 const RENDER_HTML_CACHE_MAX_BYTES = Math.max(
@@ -413,43 +437,10 @@ function generateUniqueId() {
  * and then calls the Mermaid API to render them.
  * @param {HTMLElement} container The container element to search within.
  */
-async function waitForTerminalPersistence(messageDom, timeoutMs = 4000) {
-    if (!messageDom) return;
-    if (messageDom.dataset?.vcpTerminalPersisting === 'true' && !messageDom.dataset?.vcpPersistenceState) {
-        // Allow mainChatStreamConsumer one brief turn to advance from projectTerminal -> setPersistenceState('saving').
-        await new Promise((resolve) => setTimeout(resolve, 30));
-    }
-    if (messageDom.dataset?.vcpPersistenceState !== 'saving') return;
-
-    await new Promise((resolve) => {
-        let settled = false;
-        const finish = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            messageDom.removeEventListener?.('vcp:persistence-settled', finish);
-            resolve();
-        };
-        const timer = setTimeout(finish, timeoutMs);
-        messageDom.addEventListener?.('vcp:persistence-settled', finish, { once: true });
-    });
-}
-
 async function persistRepairedMermaidInHistory({ messageId, originalCode, fixedCode, targetContext, messageDom, isAutoRepair = false, manual = false }) {
     if (!messageId || !originalCode || !fixedCode) return;
 
-    await waitForTerminalPersistence(messageDom);
     if (rendererDisposed) return;
-
-    if (messageDom?.dataset?.vcpPersistenceState === 'unsaved') {
-        if (manual) {
-            mainRendererReferences?.uiHelper?.showToastNotification?.(
-                '原消息尚未保存至历史记录，本次图表仅临时显示修复结果；请先重试保存原消息',
-                'warning'
-            );
-        }
-        return;
-    }
 
     if (messageDom?._vcpMessageModel && messageDom._vcpMessageModel.id === messageId) {
         const modelPatch = patchMessageMermaidContent(messageDom._vcpMessageModel, originalCode, fixedCode);
@@ -497,7 +488,7 @@ async function persistRepairedMermaidInHistory({ messageId, originalCode, fixedC
 
         try {
             const found = await tryMutateDisk();
-            // Auxiliary windows (without vcpPersistenceState) may settle persistTerminal right after DOM projection.
+            // Auxiliary windows may settle persistTerminal right after DOM projection.
             if (!found && isAutoRepair && !rendererDisposed) {
                 await new Promise((resolve) => setTimeout(resolve, 150));
                 if (!rendererDisposed) {
@@ -1176,7 +1167,7 @@ function processAndInjectScopedCss(content, scopeId, options = {}) {
             }
             // Scope IDs are generated per message, but include the surface namespace
             // in the lookup as a hard boundary when two renderers share a document.
-            const styleSelector = `style[data-vcp-scope-id="${escapeCssAttributeValue(scopeId)}"][data-vcp-surface-id="${escapeCssAttributeValue(surfaceId)}"]`;
+            const styleSelector = `style[data-vcp-scope-id="${escapeCssAttributeValue(scopeId)}"][data-vcp-surface-id="${escapeCssAttributeValue(surfaceId)}"]${options.stray ? '[data-vcp-stray]' : ':not([data-vcp-stray])'}`;
             const ownerDocument = mainRendererReferences?.document || mainRendererReferences?.chatMessagesDiv?.ownerDocument;
             if (!ownerDocument?.head) throw new Error('MessageRenderer has no owning document head');
             let styleElement = [...ownedStyleElements].find((element) => element.matches?.(styleSelector));
@@ -1186,6 +1177,7 @@ function processAndInjectScopedCss(content, scopeId, options = {}) {
                 styleElement.type = 'text/css';
                 styleElement.setAttribute('data-vcp-scope-id', scopeId);
                 styleElement.setAttribute('data-vcp-surface-id', surfaceId);
+                if (options.stray) styleElement.setAttribute('data-vcp-stray', '');
                 ownerDocument.head.appendChild(styleElement);
                 ownedStyleElements.add(styleElement);
             }
@@ -1214,17 +1206,54 @@ function processAndInjectScopedCss(content, scopeId, options = {}) {
 }
 
 
-function removeOwnedMessageScopeStyle(scopeId) {
+function removeOwnedMessageScopeStyle(scopeId, strayOnly = false) {
     if (!scopeId) return;
     for (const styleElement of ownedStyleElements) {
         if (
             styleElement.getAttribute('data-vcp-surface-id') === surfaceId
             && styleElement.getAttribute('data-vcp-scope-id') === scopeId
+            && (!strayOnly || styleElement.hasAttribute('data-vcp-stray'))
         ) {
             styleElement.remove();
             ownedStyleElements.delete(styleElement);
         }
     }
+}
+
+/**
+ * 最后一道兜底：编译后的 HTML 写入页面前，把仍残留的真实 <style> 取出来。
+ * 前面按源码提取，难免和 Markdown 的解析结果有出入；这里直接看解析出的节点。
+ * 整条消息定稿时限定在本条消息内，单独存放，不覆盖前面已提取的规则；流式片段只去掉。
+ */
+function detachStrayStyles(html, contentDiv = null) {
+    if (typeof html !== 'string') return html;
+    const messageItem = contentDiv?.classList.contains('md-content') ? contentDiv.closest('.message-item') : null;
+    const css = [];
+    if (/<style\b/i.test(html)) {
+        const template = (contentDiv || mainRendererReferences.chatMessagesDiv).ownerDocument.createElement('template');
+        template.innerHTML = html;
+        const styles = template.content.querySelectorAll('style');
+        if (styles.length) {
+            for (const style of styles) {
+                if (messageItem?.id) css.push(scopeCssCached(style.textContent, messageItem.id));
+                style.remove();
+            }
+            // 模板里 noscript 会解析出节点，写进页面后却是纯文本，可能重新拼出 style；它本来就不显示。
+            template.content.querySelectorAll('noscript').forEach(node => node.remove());
+            html = template.innerHTML;
+        }
+    }
+    if (messageItem?.id) {
+        const scopedCss = css.filter(Boolean).join('\n');
+        if (scopedCss) processAndInjectScopedCss('', messageItem.id, { stray: true, scopedCssOverride: scopedCss });
+        else if (contentDiv._vcpHasStrayStyle) removeOwnedMessageScopeStyle(messageItem.id, true);
+        contentDiv._vcpHasStrayStyle = Boolean(scopedCss);
+    }
+    return html;
+}
+
+function setContentAndProcessImages(contentDiv, rawHtml, messageId) {
+    imageHandler.setContentAndProcessImages(contentDiv, detachStrayStyles(rawHtml, contentDiv), messageId);
 }
 
 function processAssistantScopedHtmlContent(content, scopeId, messageItem = null, options = {}) {
@@ -1281,12 +1310,28 @@ function processAssistantScopedHtmlContent(content, scopeId, messageItem = null,
     }
 
     const styles = [];
-    const restoredContent = tokenizeVcpDocument(content, { mode: options.mode || 'final' }).map(region => {
-        const raw = content.slice(region.start, region.end);
-        if (region.kind !== 'style' || !region.closed) return raw;
-        styles.push(raw);
-        return '<!-- VCP-SCOPED-STYLE-EXTRACTED -->';
+    const extractStyles = (source, inThought = false) => tokenizeVcpDocument(source, { mode: options.mode || 'final' }).map(region => {
+        const raw = source.slice(region.start, region.end);
+        // 没闭合的思维链定稿时按普通正文显示，其中的 style 同样要限定在本条消息内；流式时整段是纯文本，不用管。
+        if (region.kind === 'thought-chain' && !region.closed && !inThought && options.mode !== 'stream') {
+            const bodyStart = raw.indexOf('\n') + 1;
+            return raw.slice(0, bodyStart) + extractStyles(raw.slice(bodyStart), true);
+        }
+        if (region.kind !== 'style') return raw;
+        // 未闭合的 style（回复被打断）留在正文里会被浏览器自动补全，样式作用到整个窗口。
+        // 流式片段和被工具回执隔开的片段（带 cssChunks）只隐藏；整条定稿时补上闭合标签，照常限定在本条消息内。
+        const extracted = '<!-- VCP-SCOPED-STYLE-EXTRACTED -->';
+        if (region.closed) {
+            styles.push(raw);
+            return extracted;
+        }
+        // 末尾换行要留下，后面的工具结果必须从行首开始才认得出来；断流提示也不属于样式。
+        const notice = findInterruptNotice(raw);
+        const css = (notice === -1 ? raw : raw.slice(0, notice)).trimEnd();
+        if (!options.cssChunks) styles.push(`${css}</style>`);
+        return extracted + raw.slice(css.length);
     }).join('');
+    const restoredContent = extractStyles(content);
     processAndInjectScopedCss(styles.join('\n'), scopeId, { ...options, messageItem });
 
     return restoredContent;
@@ -1556,6 +1601,7 @@ function computeMessageSourceSignature(message) {
         const parts = [String(message.assistantSegments.length)];
         for (let i = 0; i < message.assistantSegments.length; i++) {
             const seg = message.assistantSegments[i];
+            if (seg?.tool_call_draft) parts.push(`d:${buildRenderSourceFingerprint(JSON.stringify(seg.tool_call_draft))}`);
             if (typeof seg?.content === 'string') {
                 parts.push(`c:${buildRenderSourceFingerprint(seg.content)}`);
             } else if (Array.isArray(seg?.tool_calls)) {
@@ -1907,7 +1953,7 @@ function parseStreamTailMarkdown(text, options = {}) {
 
     if (sealedBlock) {
         const prefixHtml = sealedBlock.prefix
-            ? restoreToolResultHtml(markedInstance.parse(sealedBlock.prefix))
+            ? restoreToolResultHtml(parseMarkdownWithInlineTagGuard(markedInstance, sealedBlock.prefix))
             : '';
         const isThoughtChain = sealedBlock === unclosedThoughtChain;
         const sealedText = restoreToolResultSource(isThoughtChain ? sealedBlock.thought : sealedBlock.content);
@@ -1925,11 +1971,11 @@ function parseStreamTailMarkdown(text, options = {}) {
     const unclosedFence = findUnclosedStreamCodeFence(processedText);
 
     if (!unclosedFence) {
-        return restoreToolResultHtml(markedInstance.parse(processedText));
+        return restoreToolResultHtml(parseMarkdownWithInlineTagGuard(markedInstance, processedText));
     }
 
     const prefixHtml = unclosedFence.prefix
-        ? restoreToolResultHtml(markedInstance.parse(unclosedFence.prefix))
+        ? restoreToolResultHtml(parseMarkdownWithInlineTagGuard(markedInstance, unclosedFence.prefix))
         : '';
     const languageClass = unclosedFence.language
         ? ` language-${escapeHtml(unclosedFence.language)}`
@@ -2082,6 +2128,30 @@ function handleToolResultDeleteClick(button) {
  * 隐藏后其效果与原先垃圾桶删除一致（在发给 AI 的上下文中完全剔除，节省 Token 且不干扰对话），
  * 且具备完全无损性，用户随时可以再次点击恢复注入。
  */
+function collectRenderedToolResultBubbles(messageItem) {
+    const contentRoot = messageItem?.querySelector?.('.md-content') || messageItem;
+    if (!contentRoot?.querySelectorAll) return [];
+    return [...contentRoot.querySelectorAll('.vcp-tool-result-bubble')].filter(bubble =>
+        !bubble.parentElement?.closest?.('.vcp-tool-result-bubble'));
+}
+
+function refreshKnownMessageSignature(messageId, updatedMessage) {
+    if (!messageId || !updatedMessage || !knownMessageHeights.has(messageId)) return;
+    const prev = knownMessageHeights.get(messageId);
+    if (prev) {
+        knownMessageHeights.set(messageId, {
+            ...prev,
+            signature: computeMessageSourceSignature(updatedMessage),
+        });
+    }
+}
+
+function inspectMessageContextVisibility(message) {
+    return inspectRawMessageContextVisibility(message, {
+        isCheckpoint: isContextCheckpoint(message),
+    });
+}
+
 function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetHidden, bubbleElement = null, buttonElement = null) {
     const notify = (text, type = 'info') => mainRendererReferences.uiHelper?.showToastNotification?.(text, type);
     const messageId = messageItem?.dataset?.messageId;
@@ -2090,9 +2160,12 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
     if (
         messageItem.classList.contains('streaming')
         || messageItem.classList.contains('thinking')
+        || messageItem.classList.contains('editing')
+        || messageItem.classList.contains('message-item-editing')
+        || messageItem.classList.contains('side-chat-editing')
         || streamManager.isMessageActive?.(messageId)
     ) {
-        notify('消息仍在生成中，暂时无法修改工具结果状态', 'warning');
+        notify('消息仍在生成或编辑中，暂时无法修改工具结果状态', 'warning');
         return false;
     }
 
@@ -2111,6 +2184,12 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
         return false;
     }
 
+    const renderedBubbles = collectRenderedToolResultBubbles(messageItem);
+    const domOrdinal = (bubbleElement && messageItem.contains(bubbleElement))
+        ? renderedBubbles.indexOf(bubbleElement)
+        : -1;
+    const effectiveOrdinal = domOrdinal >= 0 ? domOrdinal : ordinal;
+
     const matches = collectClosedToolResultRanges(content).map((range, index) => {
         const raw = content.slice(range.start, range.end);
         return {
@@ -2126,9 +2205,9 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
     const hashMatches = hash ? matches.filter(item => item.hash === hash) : [];
     if (hashMatches.length > 0) {
         target = hashMatches.reduce((best, cur) =>
-            Math.abs(cur.ordinal - ordinal) < Math.abs(best.ordinal - ordinal) ? cur : best);
-    } else if (ordinal >= 0 && ordinal < matches.length) {
-        target = matches[ordinal];
+            Math.abs(cur.ordinal - effectiveOrdinal) < Math.abs(best.ordinal - effectiveOrdinal) ? cur : best);
+    } else if (effectiveOrdinal >= 0 && effectiveOrdinal < matches.length) {
+        target = matches[effectiveOrdinal];
     }
 
     if (!target) {
@@ -2139,15 +2218,22 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
     const originalContentSnapshot = JSON.stringify(message.content);
     const updatedRawBlock = setToolResultHidden(target.raw, targetHidden);
     const newText = content.slice(0, target.start) + updatedRawBlock + content.slice(target.end);
+    const nextSegments = Array.isArray(message.assistantSegments)
+        ? applyTextReplacementsToAssistantSegments(message.assistantSegments, content, [
+            { start: target.start, end: target.end, raw: updatedRawBlock }
+        ])
+        : undefined;
 
     const updatedMessage = {
         ...message,
-        content: isTextObject ? { ...message.content, text: newText } : newText
+        content: isTextObject ? { ...message.content, text: newText } : newText,
+        ...(nextSegments !== undefined ? { assistantSegments: nextSegments } : {}),
     };
     const updatedContentSnapshot = JSON.stringify(updatedMessage.content);
     history[messageIndex] = updatedMessage;
     mainRendererReferences.currentChatHistoryRef.set(history);
     messageItem._vcpMessageModel = updatedMessage;
+    refreshKnownMessageSignature(messageId, updatedMessage);
 
     const selectedItem = mainRendererReferences.currentSelectedItemRef.get();
     const topicId = mainRendererReferences.currentTopicIdRef.get();
@@ -2164,7 +2250,11 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
             if (latestSnapshot !== originalContentSnapshot && latestSnapshot !== updatedContentSnapshot) {
                 throw new Error('消息内容已变化，请刷新后重试');
             }
-            latest[index] = { ...latest[index], content: updatedMessage.content };
+            latest[index] = {
+                ...latest[index],
+                content: updatedMessage.content,
+                ...(nextSegments !== undefined ? { assistantSegments: updatedMessage.assistantSegments } : {}),
+            };
             return latest;
         }).catch(error => {
             console.error('[MessageRenderer] Failed to persist tool result visibility state:', error);
@@ -2173,7 +2263,9 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
     }
     const resolvedBubble = (bubbleElement && messageItem.contains(bubbleElement))
         ? bubbleElement
-        : messageItem.querySelector(`.vcp-tool-result-bubble[data-vcp-tool-result-index="${target.ordinal}"]`);
+        : (renderedBubbles.length === matches.length
+            ? renderedBubbles[target.ordinal]
+            : messageItem.querySelector(`.vcp-tool-result-bubble[data-vcp-tool-result-index="${target.ordinal}"]`));
     if (!syncToolResultBubbleVisibilityDom(resolvedBubble, buttonElement, updatedRawBlock, targetHidden)) {
         updateMessageContent(messageId, updatedMessage.content);
     }
@@ -2183,6 +2275,193 @@ function toggleToolResultVisibilityInMessage(messageItem, ordinal, hash, targetH
         notify('已恢复此工具结果，后续对话将重新包含此上下文', 'success');
     }
     return true;
+}
+
+/**
+ * 单次原子事务批量切换本消息块全部已闭合工具结果与附件的上下文显隐状态，
+ * 并原地无损同步 DOM（零整楼闪烁、保留工具折叠态、同步 FC assistantSegments）。
+ */
+async function setMessageContextItemsVisibility(messageItem, explicitTargetHidden = null) {
+    const notify = (text, type = 'info') => mainRendererReferences.uiHelper?.showToastNotification?.(text, type);
+    const messageId = messageItem?.dataset?.messageId;
+    if (!messageId) return { success: false, reason: 'missing-message-id' };
+
+    if (
+        messageItem.classList.contains('streaming')
+        || messageItem.classList.contains('thinking')
+        || messageItem.classList.contains('editing')
+        || messageItem.classList.contains('message-item-editing')
+        || messageItem.classList.contains('side-chat-editing')
+        || messageItem.dataset.vcpAttachmentSorting === 'true'
+        || streamManager.isMessageActive?.(messageId)
+    ) {
+        notify('消息正在生成或编辑中，暂时无法修改上下文显隐状态', 'warning');
+        return { success: false, reason: 'message-busy' };
+    }
+
+    const history = [...mainRendererReferences.currentChatHistoryRef.get()];
+    const messageIndex = history.findIndex(m => m?.id === messageId);
+    if (messageIndex === -1) {
+        notify('未在历史记录中找到该消息', 'error');
+        return { success: false, reason: 'message-not-found' };
+    }
+
+    const previousMessage = history[messageIndex];
+    const inspection = inspectMessageContextVisibility(previousMessage);
+    if (!inspection.action) {
+        return { success: false, reason: 'no-controllable-items' };
+    }
+
+    const targetHidden = typeof explicitTargetHidden === 'boolean'
+        ? explicitTargetHidden
+        : inspection.action.targetHidden;
+
+    const isTextObject = Boolean(previousMessage.content && typeof previousMessage.content === 'object' && typeof previousMessage.content.text === 'string');
+    const sourceText = typeof previousMessage.content === 'string'
+        ? previousMessage.content
+        : (isTextObject ? previousMessage.content.text : null);
+    const batchTools = typeof sourceText === 'string'
+        ? setAllToolResultsHidden(sourceText, targetHidden)
+        : { text: '', total: 0, changedCount: 0, blocks: [] };
+
+    const nextContent = batchTools.changedCount > 0
+        ? (isTextObject ? { ...previousMessage.content, text: batchTools.text } : batchTools.text)
+        : previousMessage.content;
+    const nextSegments = (batchTools.changedCount > 0 && Array.isArray(previousMessage.assistantSegments))
+        ? applyTextReplacementsToAssistantSegments(previousMessage.assistantSegments, sourceText, batchTools.blocks)
+        : previousMessage.assistantSegments;
+
+    let attachmentsChangedCount = 0;
+    const nextAttachments = Array.isArray(previousMessage.attachments)
+        ? previousMessage.attachments.map(att => {
+            if (!att || typeof att !== 'object') return att;
+            const currentlyHidden = att.hiddenInContext === true;
+            if (currentlyHidden === targetHidden) return att;
+            attachmentsChangedCount += 1;
+            const patched = { ...att };
+            if (targetHidden) patched.hiddenInContext = true;
+            else delete patched.hiddenInContext;
+            return patched;
+        })
+        : previousMessage.attachments;
+
+    const totalChanged = batchTools.changedCount + attachmentsChangedCount;
+    if (totalChanged === 0) {
+        return { success: true, targetHidden, changedCount: 0 };
+    }
+
+    const originalContentSnapshot = JSON.stringify(previousMessage.content);
+    const originalAttachmentsSnapshot = JSON.stringify(previousMessage.attachments || []);
+    const updatedMessage = {
+        ...previousMessage,
+        ...(batchTools.changedCount > 0 ? { content: nextContent } : {}),
+        ...(Array.isArray(previousMessage.assistantSegments) && nextSegments !== previousMessage.assistantSegments
+            ? { assistantSegments: nextSegments }
+            : {}),
+        ...(attachmentsChangedCount > 0 ? { attachments: nextAttachments } : {}),
+    };
+    const updatedContentSnapshot = JSON.stringify(updatedMessage.content);
+    const updatedAttachmentsSnapshot = JSON.stringify(updatedMessage.attachments || []);
+
+    history[messageIndex] = updatedMessage;
+    mainRendererReferences.currentChatHistoryRef.set(history);
+    messageItem._vcpMessageModel = updatedMessage;
+    refreshKnownMessageSignature(messageId, updatedMessage);
+
+    if (messageItem.dataset.vcpDomEvicted !== 'true') {
+        if (batchTools.changedCount > 0) {
+            const renderedBubbles = collectRenderedToolResultBubbles(messageItem);
+            let syncedAllToolBubbles = renderedBubbles.length === batchTools.blocks.length;
+            if (syncedAllToolBubbles) {
+                for (let i = 0; i < batchTools.blocks.length; i++) {
+                    if (!syncToolResultBubbleVisibilityDom(renderedBubbles[i], null, batchTools.blocks[i].raw, targetHidden)) {
+                        syncedAllToolBubbles = false;
+                        break;
+                    }
+                }
+            }
+            if (!syncedAllToolBubbles) {
+                updateMessageContent(messageId, updatedMessage.content);
+            }
+        }
+        if (attachmentsChangedCount > 0) {
+            const wrappers = messageItem.querySelectorAll('.message-attachments > .message-attachment-wrapper');
+            wrappers.forEach(wrapper => {
+                const eyeBtn = wrapper.querySelector(':scope > .message-attachment-eye-btn');
+                syncAttachmentVisibilityDom(wrapper, eyeBtn, targetHidden);
+            });
+        }
+    }
+
+    const selectedItem = mainRendererReferences.currentSelectedItemRef.get();
+    const topicId = mainRendererReferences.currentTopicIdRef.get();
+    // 分支话题会沿用消息编号，等待写盘期间切走后不能再动当前界面
+    const scopeIsCurrent = () => {
+        const active = mainRendererReferences.currentSelectedItemRef.get();
+        return active?.id === selectedItem?.id && active?.type === selectedItem?.type
+            && mainRendererReferences.currentTopicIdRef.get() === topicId;
+    };
+    if (selectedItem?.id && topicId && mainRendererReferences.historyMutationAuthority?.mutate) {
+        try {
+            await mainRendererReferences.historyMutationAuthority.mutate({
+                itemId: selectedItem.id,
+                itemType: selectedItem.type,
+                topicId,
+                category: targetHidden ? 'message-context-batch-hide' : 'message-context-batch-show',
+            }, latest => {
+                const index = latest.findIndex(item => item?.id === messageId);
+                if (index < 0) throw new Error('消息已删除，请刷新');
+                const currentEntry = latest[index];
+                if (batchTools.changedCount > 0) {
+                    const latestContentSnap = JSON.stringify(currentEntry.content);
+                    if (latestContentSnap !== originalContentSnapshot && latestContentSnap !== updatedContentSnapshot) {
+                        throw new Error('消息内容已变化，请重新操作');
+                    }
+                }
+                if (attachmentsChangedCount > 0) {
+                    const latestAttSnap = JSON.stringify(currentEntry.attachments || []);
+                    if (latestAttSnap !== originalAttachmentsSnapshot && latestAttSnap !== updatedAttachmentsSnapshot) {
+                        throw new Error('消息附件已变化，请重新操作');
+                    }
+                }
+                const nextList = latest.slice();
+                nextList[index] = {
+                    ...currentEntry,
+                    ...(batchTools.changedCount > 0 ? { content: updatedMessage.content } : {}),
+                    ...(Array.isArray(currentEntry.assistantSegments) && updatedMessage.assistantSegments
+                        ? { assistantSegments: updatedMessage.assistantSegments }
+                        : {}),
+                    ...(attachmentsChangedCount > 0 ? { attachments: updatedMessage.attachments } : {}),
+                };
+                return nextList;
+            });
+        } catch (error) {
+            console.error('[MessageRenderer] Failed to persist batch context visibility:', error);
+            if (!scopeIsCurrent()) return { success: false, error: error.message };
+            const rollbackHistory = mainRendererReferences.currentChatHistoryRef.get().map(entry =>
+                entry?.id === messageId ? previousMessage : entry);
+            mainRendererReferences.currentChatHistoryRef.set(rollbackHistory);
+            if (messageItem.isConnected) {
+                messageItem._vcpMessageModel = previousMessage;
+                refreshKnownMessageSignature(messageId, previousMessage);
+                await messageRenderer.updateMessageUI?.(messageId, previousMessage);
+            }
+            notify(`保存显隐状态失败：${error.message}`, 'error');
+            return { success: false, error: error.message };
+        }
+    }
+
+    const toastMessage = targetHidden
+        ? `已在上下文中隐藏本消息全部 ${inspection.action.summary}`
+        : `已恢复开启本消息全部 ${inspection.action.summary}`;
+    if (scopeIsCurrent()) notify(toastMessage, 'success');
+    return {
+        success: true,
+        targetHidden,
+        changedCount: totalChanged,
+        toolChangedCount: batchTools.changedCount,
+        attachmentChangedCount: attachmentsChangedCount,
+    };
 }
 
 // 保留旧函数名作为兼容别名
@@ -2286,6 +2565,9 @@ function canEvictMessage(item, evictContext = null) {
     if (item.classList.contains('streaming')
         || item.classList.contains('thinking')
         || item.classList.contains('editing')
+        || item.classList.contains('message-item-editing')
+        || item.classList.contains('side-chat-editing')
+        || item.dataset.vcpAttachmentSorting === 'true'
         || item.dataset.vcpHeavyActivating === 'true') return false;
     if (item.hasAttribute('contenteditable') && item.getAttribute('contenteditable') !== 'false') return false;
     const history = mainRendererReferences.currentChatHistoryRef.get();
@@ -2316,6 +2598,7 @@ function canEvictMessage(item, evictContext = null) {
     for (let i = 0; i < thoughts.length; i++) {
         if (thoughts[i].classList.contains('expanded')) return false;
     }
+    if (content.getElementsByClassName('vcp-tool-summary-microcard').length > 0) return false;
     const mermaids = content.getElementsByClassName('mermaid-viewer');
     for (let i = 0; i < mermaids.length; i++) {
         const scale = mermaids[i].dataset?.scale;
@@ -2414,11 +2697,11 @@ let templateCompiler = null;
 
 function renderHostedHistoryTemplate(segments, prepare, document, renderOptions, root, session, message, isValid) {
     const prepared = segments.map(segment => {
-        if (Array.isArray(segment?.tool_calls)) return segment;
+        if (segment?.tool_call_draft || Array.isArray(segment?.tool_calls)) return segment;
         return { content: typeof segment?.content === 'string' && segment.content ? prepare(segment.content) : '' };
     });
     const sync = () => renderHostedAssistantSegments(prepared, text => renderMarkdownToHtml(text, renderOptions), document);
-    if (!prepared.some(segment => segment.content && !Array.isArray(segment.tool_calls))) return sync();
+    if (prepared.some(s => s.tool_call_draft) || !prepared.some(segment => segment.content && !Array.isArray(segment.tool_calls))) return sync();
     const text = JSON.stringify(prepared.map(segment => Array.isArray(segment.tool_calls) ? null : segment.content));
     return renderHistoryTemplate(text, renderOptions, root, session, message, isValid, { prepared, document, sync });
 }
@@ -2491,12 +2774,32 @@ let contentRuntime = null;
 let rendererListenerDisposers = [];
 let toolPresentation = null;
 let chartEmbedHost = null;
+let summaryViewer = null;
+let unregisterTransferDropZone = null;
 function disposeRendererListeners() {
+    floorSyncGeneration += 1;
+    floorSyncScheduled = false;
+    unregisterTransferDropZone?.();
+    unregisterTransferDropZone = null;
+    summaryViewer?.closeMicrocard?.();
     chartEmbedHost?.dispose();
     chartEmbedHost = null;
     toolPresentation?.dispose();
     toolPresentation = null;
     rendererListenerDisposers.splice(0).reverse().forEach(dispose => { try { dispose(); } catch (error) { console.warn('[MessageRenderer] listener dispose failed:', error); } });
+}
+function scheduleFloorProjection() {
+    if (floorSyncScheduled || rendererDisposed) return;
+    const generation = floorSyncGeneration;
+    floorSyncScheduled = true;
+    queueMicrotask(() => {
+        if (generation !== floorSyncGeneration) return;
+        floorSyncScheduled = false;
+        if (rendererDisposed) return;
+        const root = mainRendererReferences?.chatMessagesDiv;
+        if (!root?.isConnected) return;
+        projectFloorNumbers(root, mainRendererReferences.currentChatHistoryRef?.get());
+    });
 }
 function disposeRendererResources() {
     rendererDisposed = true;
@@ -2509,6 +2812,8 @@ function disposeRendererResources() {
     for (const content of [...ownedAnimationContents]) {
         try { cleanupAnimationsInContent(content); } catch (error) { console.warn('[Animation] renderer cleanup failed:', error); }
     }
+    summaryViewer?.dispose?.();
+    summaryViewer = null;
     offscreenWindow?.destroy();
     renderWorkerClient?.dispose();
     disposeRendererListeners();
@@ -2546,10 +2851,12 @@ const renderSessionAuthority = createRenderSessionAuthority({
     resolveDefaultRoot: () => mainRendererReferences?.chatMessagesDiv || null,
 });
 const renderTaskOwner = createSurfaceTaskOwner();
+const sessionRemovedIdsByRoot = new WeakMap();
 
 function invalidateRenderSession(root = null) {
     const ownerRoot = root || mainRendererReferences?.chatMessagesDiv || null;
     if (ownerRoot) {
+        sessionRemovedIdsByRoot.delete(ownerRoot);
         // Navigation/teardown must never leave a retained root visually hidden.
         delete ownerRoot.dataset.vcpHistoryPresentation;
         ownerRoot._vcpHistoryPhase?.spacer.remove();
@@ -2577,6 +2884,11 @@ function escapeCssAttributeValue(value) {
     return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+function queryMessageItemById(root, messageId) {
+    if (messageId === undefined || messageId === null || messageId === '') return null;
+    return root?.querySelector?.(`.message-item[data-message-id="${escapeCssAttributeValue(messageId)}"]`) || null;
+}
+
 function cleanupScopedStylesForMessage(messageItem, messageId = null) {
     if (!messageItem && !messageId) return;
     const scopeId = messageItem?.id;
@@ -2601,6 +2913,7 @@ function cleanupToolResultFullContentForRoot(root) {
 
 function cleanupMessageDomResources(messageItem, messageId = null, cleanupOptions = {}) {
     if (!messageItem) return;
+    summaryViewer?.cleanupForMessage?.(messageItem);
     const release = action => {
         try { action(); } catch (error) { console.warn('[MessageRenderer] resource cleanup failed:', error); }
     };
@@ -2632,8 +2945,11 @@ function cleanupMessageDomResources(messageItem, messageId = null, cleanupOption
 }
 
 function removeMessageById(messageId, saveHistory = false, root = mainRendererReferences.chatMessagesDiv) {
+    if (root && messageId !== undefined && messageId !== null) {
+        sessionRemovedIdsByRoot.get(root)?.add(String(messageId));
+    }
     projectForgeTopicSurface.remove(root, messageId);
-    const item = root?.querySelector?.(`.message-item[data-message-id="${messageId}"]`);
+    const item = queryMessageItemById(root, messageId);
     if (item) {
         // --- NEW: Cleanup dynamic content before removing from DOM ---
         cleanupMessageDomResources(item, messageId);
@@ -2672,11 +2988,13 @@ function removeMessageById(messageId, saveHistory = false, root = mainRendererRe
 }
 
 function clearChat(root = mainRendererReferences.chatMessagesDiv) {
+    if (root?.dataset?.vcpHistoryPresentation === 'stale') delete root.dataset.vcpHistoryPresentation;
     for (const controller of [...activeMermaidRepairControllers]) {
         try { controller.abort(); } catch { /* abort cleanup */ }
     }
     activeMermaidRepairControllers.clear();
     autoRepairedMermaidKeys.clear();
+    summaryViewer?.closeAll?.();
     projectForgeTopicSurface.clear(root);
     invalidateRenderSession(root);
     chartEmbedHost?.clear();
@@ -2715,6 +3033,61 @@ function clearChat(root = mainRendererReferences.chatMessagesDiv) {
 }
 
 
+/**
+ * 切换话题时旧内容先留在原位（设置「切话题直接显示」），等新历史首批挂载的那一帧由
+ * replaceStaleHistory 整体换掉。这里先停掉旧话题的媒体和未完成的分批渲染。
+ * 没有可留的内容时返回 false，调用方照常 clearChat。
+ */
+function markHistoryStale(root = mainRendererReferences.chatMessagesDiv) {
+    if (!root?.querySelector?.('.message-item')) return false;
+    invalidateRenderSession(root);
+    for (const controller of [...activeMermaidRepairControllers]) {
+        try { controller.abort(); } catch { /* abort cleanup */ }
+    }
+    activeMermaidRepairControllers.clear();
+    summaryViewer?.closeAll?.();
+    root.querySelectorAll('audio, video').forEach(media => { try { media.pause(); } catch { /* detached */ } });
+    root.dataset.vcpHistoryPresentation = 'stale';
+    return true;
+}
+
+function isHistoryStale(root = mainRendererReferences.chatMessagesDiv) {
+    return root?.dataset?.vcpHistoryPresentation === 'stale';
+}
+
+// 新消息刚挂上的两帧按真实高度排版（chat.css 的 [data-vcp-history-swap]）：
+// content-visibility: auto 的占位高度会让同一帧里的滚动定位算错。
+function layoutAtRealHeight(root) {
+    if (!root?.dataset) return;
+    root.dataset.vcpHistorySwap = '';
+    const view = root.ownerDocument?.defaultView;
+    view?.requestAnimationFrame?.(() => view.requestAnimationFrame(() => { delete root.dataset.vcpHistorySwap; }));
+}
+
+/**
+ * 与 clearChat 撤下旧消息的方式相同，但在新历史首批的 HTML 已生成之后才执行：
+ * 不清懒加载工具内容和完整结果表（新消息已登记进去，旧消息的登记由逐条清理释放），
+ * 不动内存历史，保留话题创建时间气泡。
+ */
+function replaceStaleHistory(root) {
+    if (!root) return;
+    refreshCachedScrollbarMetrics(root);
+    const shellWidth = root.clientWidth || cachedShellWidth;
+    const containerWidth = root.closest?.('.chat-messages-container')?.clientWidth || shellWidth;
+    cachedShellWidth = shellWidth;
+    const allMessages = [...root.querySelectorAll('.message-item')];
+    for (const item of allMessages) recordKnownMessageHeight(item, { shellWidth, rootWidth: containerWidth });
+    for (const node of [...root.childNodes]) {
+        if (node.nodeType === 1 && node.id === 'topicTimestampBubble') continue;
+        root.removeChild(node);
+    }
+    for (const item of allMessages) cleanupMessageDomResources(item, item.dataset?.messageId || null);
+    chartEmbedHost?.clear();
+    // 旧内容撤下和新内容挂上在同一帧，不再淡入。
+    delete root.dataset.vcpHistoryPresentation;
+    layoutAtRealHeight(root);
+}
+
 function initializeMessageRenderer(refs) {
     rendererDisposed = false;
     disposeRendererListeners();
@@ -2734,6 +3107,13 @@ function initializeMessageRenderer(refs) {
     });
     mainRendererReferences.chatMessagesDiv.setAttribute('data-vcp-projectforge-root', '');
     projectForgeTopicSurface.replaceHistory(mainRendererReferences.chatMessagesDiv, mainRendererReferences.currentChatHistoryRef.get());
+    if (floorProjectionEnabled) {
+        projectFloorNumbers(mainRendererReferences.chatMessagesDiv, mainRendererReferences.currentChatHistoryRef.get());
+        const unsubscribeFloorHistory = subscribeHistoryChange(scheduleFloorProjection);
+        if (typeof unsubscribeFloorHistory === 'function') {
+            rendererListenerDisposers.push(unsubscribeFloorHistory);
+        }
+    }
 
     applyMarkdownPolicy(mainRendererReferences.markedInstance);
     templateCompiler = createRenderTemplateCompiler({ mainRendererReferences, contentProcessor, fixEmoticonUrlsInMarkdown, deferToolRequest, registerLazyTool, toolResultFullContentMap });
@@ -2794,6 +3174,20 @@ function initializeMessageRenderer(refs) {
         }
     });
 
+    summaryViewer?.dispose?.();
+    summaryViewer = createMessageSummaryViewer(mainRendererReferences);
+
+    // 旧话题内容留着等替换的那一会儿不接鼠标，免得点到旧话题的按钮。
+    // 不用 CSS pointer-events：它会继承，挂标记时整棵旧内容要重算样式。
+    const blockStaleHistoryPointer = (event) => {
+        if (!event.target?.closest?.('[data-vcp-history-presentation="stale"]')) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    };
+    for (const type of ['pointerdown', 'mousedown', 'click', 'dblclick', 'auxclick', 'contextmenu']) {
+        ownRendererListener(mainRendererReferences.chatMessagesDiv.ownerDocument, type, blockStaleHistoryPointer, true);
+    }
+
     // --- Event Delegation ---
     ownRendererListener(mainRendererReferences.chatMessagesDiv, 'scroll', (e) => {
         const target = e.target;
@@ -2813,6 +3207,22 @@ function initializeMessageRenderer(refs) {
             return;
         }
 
+        const summaryChip = e.target.closest('.vcp-tool-call-summary-chip');
+        if (summaryChip) {
+            const messageItem = summaryChip.closest('.message-item');
+            if (messageItem) {
+                const messageId = messageItem.dataset.messageId;
+                const message = mainRendererReferences.currentChatHistoryRef?.get?.()
+                    ?.find?.(m => m.id === messageId)
+                    || messageItem._vcpMessageModel
+                    || null;
+                if (summaryViewer?.openFromChip?.(summaryChip, { messageItem, message })) {
+                    e.stopPropagation();
+                }
+            }
+            return;
+        }
+
         // 1. Handle collapsible tool calls, tool results and thought chains
         const toolSummary = e.target.closest('.vcp-tool-summary');
         if (toolSummary) {
@@ -2827,6 +3237,11 @@ function initializeMessageRenderer(refs) {
                 const details = bubble.querySelector(':scope > .vcp-tool-details');
                 const template = bubble.querySelector(':scope > .vcp-tool-details-template');
                 const willExpand = !bubble.classList.contains('expanded');
+                if (bubble.dataset.fcPhase === 'streaming') {
+                    bubble.dataset.vcpToolTouched = 'true';
+                    bubble.classList.toggle('expanded', willExpand);
+                    return;
+                }
 
                 if (willExpand) {
                     // 真正的懒挂载：折叠态不让完整工具载荷进入活动布局树。
@@ -2902,6 +3317,22 @@ function initializeMessageRenderer(refs) {
         }
     });
 
+    ownRendererListener(mainRendererReferences.chatMessagesDiv, 'keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const summaryChip = e.target?.closest?.('.vcp-tool-call-summary-chip');
+        if (!summaryChip) return;
+        const messageItem = summaryChip.closest('.message-item');
+        if (!messageItem) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const messageId = messageItem.dataset.messageId;
+        const message = mainRendererReferences.currentChatHistoryRef?.get?.()
+            ?.find?.(m => m.id === messageId)
+            || messageItem._vcpMessageModel
+            || null;
+        summaryViewer?.openFromChip?.(summaryChip, { messageItem, message });
+    });
+
     // Delegated context menu
     if (features.contextMenu) ownRendererListener(mainRendererReferences.chatMessagesDiv, 'contextmenu', (e) => {
         const messageItem = e.target.closest('.message-item');
@@ -2958,22 +3389,19 @@ function initializeMessageRenderer(refs) {
     if (features.contextMenu) contextMenu.initializeContextMenu(mainRendererReferences, {
         removeMessageById: removeMessageById,
         renderMessage: renderMessage,
-        startStreamingMessage: mainRendererReferences.streamStartCapability || streamManager.startStreamingMessage,
-        startStream: mainRendererReferences.streamStartCapability,
-        cancelStream: mainRendererReferences.cancelStreamCapability,
-        cancelStreamAdmissionRelay: mainRendererReferences.cancelStreamAdmissionRelay,
         discardStreamingMessage: streamManager.discardStreamingMessage,
-        setContentAndProcessImages: imageHandler.setContentAndProcessImages,
+        setContentAndProcessImages,
         processRenderedContent: wrappedProcessRenderedContent,
         runTextHighlights: contentProcessor.highlightAllPatternsInMessage,
         preprocessFullContent: preprocessFullContent,
         renderAttachments: renderAttachments,
-        interruptHandler: mainRendererReferences.interruptHandler,
         showForwardModal: mainRendererReferences.showForwardModal,
         ensureAudioContext: mainRendererReferences.ensureAudioContext,
         updateMessageContent,
         hashToolCard: hashStringFNV1a,
         isMessageActive: messageId => streamManager.isMessageActive?.(messageId),
+        inspectMessageContextVisibility,
+        setMessageContextItemsVisibility,
         extractSpeakableTextFromContentElement: extractSpeakableTextFromContentElement,
     });
 
@@ -2997,7 +3425,7 @@ function initializeMessageRenderer(refs) {
             bindLazyTools(content);
             toolPresentation?.apply(content);
         },
-        parseTail: parseStreamTailMarkdown,
+        parseTail: (text, options) => detachStrayStyles(parseStreamTailMarkdown(text, options)),
         parseFull: parseFullMarkdown,
         prepareFinalTextForRender: prepareFinalTextForRender,
         renderMermaidDiagrams: renderMermaidDiagrams,
@@ -3006,7 +3434,7 @@ function initializeMessageRenderer(refs) {
         morphdom: mainRendererReferences.morphdom,
         renderMessage: renderMessage,
         showContextMenu: contextMenu.showContextMenu,
-        setContentAndProcessImages: imageHandler.setContentAndProcessImages,
+        setContentAndProcessImages,
         processRenderedContent: wrappedProcessRenderedContent,
         runTextHighlights: contentProcessor.highlightAllPatternsInMessage,
         preprocessFullContent: preprocessFullContent,
@@ -3049,39 +3477,247 @@ function initializeMessageRenderer(refs) {
         streamManager,
         toggleEditMode: contextMenu.toggleEditMode,
         handleRegenerateResponse: contextMenu.handleRegenerateResponse,
+        handleGroupRedo: contextMenu.handleGroupRedo,
         showForwardModal: mainRendererReferences.showForwardModal,
         ensureAudioContext: mainRendererReferences.ensureAudioContext,
         extractSpeakableTextFromContentElement,
     });
 
-    // --- 用户气泡文件拖拽支持 ---
+    // --- 跨容器附件卡片投递 DropZone（支持所有 user 块含 0 附件空泡、近邻磁吸热区、离屏冷壳唤醒与同会话单事务/跨端先增后删） ---
+    function resolveNearestUserMessageByProximity(root, hitEl, clientX, clientY, excludedEndpointKey = '') {
+        if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
+        if (hitEl?.closest?.('.message-item.assistant, .message-item.system')) return null;
+        const candidates = typeof root.querySelectorAll === 'function'
+            ? root.querySelectorAll(':scope > .message-item.user')
+            : [...(root.children || [])].filter(el => el?.classList?.contains?.('message-item') && el.classList.contains('user'));
+        let bestItem = null;
+        let bestScore = Infinity;
+        for (const cand of candidates) {
+            const candId = cand?.dataset?.messageId || '';
+            if (!candId) continue;
+            if (`${surfaceId}:msg:${candId}` === excludedEndpointKey) continue;
+            const bubbleEl = cand.querySelector?.('.md-content') || cand;
+            const rect = bubbleEl?.getBoundingClientRect?.();
+            if (!rect || (rect.width <= 0 && rect.height <= 0)) continue;
+            const dx = clientX < rect.left ? (rect.left - clientX) : (clientX > rect.right ? (clientX - rect.right) : 0);
+            const dy = clientY < rect.top ? (rect.top - clientY) : (clientY > rect.bottom ? (clientY - rect.bottom) : 0);
+            if (dy > 22) continue;
+            const rowRect = cand.getBoundingClientRect?.();
+            const inRowBand = Boolean(
+                rowRect
+                && clientX >= rowRect.left - 8
+                && clientX <= rowRect.right + 8
+                && dy <= 16
+            );
+            if (dx > 44 && !inRowBand) continue;
+            const score = dy * 1.4 + Math.min(dx, 60) * 0.5;
+            if (score < bestScore) {
+                bestScore = score;
+                bestItem = cand;
+            }
+        }
+        return bestItem;
+    }
+
+    unregisterTransferDropZone?.();
+    unregisterTransferDropZone = getSharedAttachmentTransferCoordinator().registerDropZone({
+        resolveHit(hitEl, { clientX, clientY, sourceEndpoint } = {}) {
+            const root = mainRendererReferences?.chatMessagesDiv;
+            if (!root || !hitEl || !root.contains(hitEl)) return null;
+            const excludedKey = sourceEndpoint?.endpointKey || '';
+            let messageItem = hitEl.closest?.('.message-item.user');
+            if (messageItem && root.contains(messageItem)) {
+                const directId = messageItem.dataset?.messageId || '';
+                if (!directId || `${surfaceId}:msg:${directId}` === excludedKey) {
+                    return null;
+                }
+            } else {
+                messageItem = resolveNearestUserMessageByProximity(root, hitEl, clientX, clientY, excludedKey);
+            }
+            if (!messageItem || !root.contains(messageItem)) return null;
+            const targetMessageId = messageItem.dataset?.messageId || '';
+            if (!targetMessageId) return null;
+            const endpointKey = `${surfaceId}:msg:${targetMessageId}`;
+            if (endpointKey === excludedKey) return null;
+            const history = mainRendererReferences.currentChatHistoryRef?.get?.() || [];
+            const liveTargetMsg = history.find(m => m?.id === targetMessageId) || messageItem._vcpMessageModel || null;
+            const cmdLock = mainRendererReferences.messageCommands?.isMessageAttachmentLocked?.(targetMessageId);
+            const isEditingOrStreaming = Boolean(
+                messageItem.classList?.contains('streaming')
+                || messageItem.classList?.contains('thinking')
+                || messageItem.classList?.contains('editing')
+                || messageItem.classList?.contains('message-item-editing')
+                || messageItem.classList?.contains('side-chat-editing')
+                || streamManager?.isMessageActive?.(targetMessageId)
+            );
+            const isCheckpoint = isContextCheckpoint(liveTargetMsg);
+            const hasInsertCapability = typeof mainRendererReferences.messageCommands?.insertAttachmentsToMessage === 'function';
+            const locked = Boolean(!hasInsertCapability || isEditingOrStreaming || isCheckpoint || cmdLock?.locked);
+            const lockReason = !hasInsertCapability
+                ? '当前视图不支持向消息投递附件'
+                : (isCheckpoint
+                    ? '上下文压缩锚点不支持拖入附件'
+                    : (isEditingOrStreaming
+                        ? '该消息处于编辑或生成状态，请先保存或退出编辑后再拖入附件卡片'
+                        : (cmdLock?.reason || '')));
+
+            const mdContent = messageItem.querySelector('.md-content');
+            const attachmentsEl = mdContent?.querySelector?.(':scope > .message-attachments')
+                || messageItem.querySelector('.message-attachments')
+                || null;
+            const isColdShell = messageItem.dataset?.vcpDomEvicted === 'true';
+
+            return {
+                endpointKey,
+                surface: surfaceId,
+                kind: 'message',
+                messageId: targetMessageId,
+                scope: {
+                    itemType: mainRendererReferences.currentSelectedItemRef?.get?.()?.type || 'agent',
+                    itemId: mainRendererReferences.currentSelectedItemRef?.get?.()?.id || null,
+                    topicId: mainRendererReferences.currentTopicIdRef?.get?.() || null,
+                },
+                highlightElement: mdContent || messageItem,
+                itemsContainer: attachmentsEl,
+                itemSelector: '.message-attachment-wrapper',
+                locked,
+                lockReason,
+                offscreenHoldKey: isColdShell ? endpointKey : '',
+                acquireOffscreenHold: (isColdShell && offscreenWindow?.hold)
+                    ? () => {
+                        let releaseFn = null;
+                        let cancelled = false;
+                        Promise.resolve(offscreenWindow.hold([messageItem]))
+                            .then((rel) => {
+                                if (cancelled) rel?.();
+                                else releaseFn = rel;
+                            })
+                            .catch(() => {});
+                        return () => {
+                            cancelled = true;
+                            releaseFn?.();
+                            releaseFn = null;
+                        };
+                    }
+                    : null,
+                onBlockedToast: msg => mainRendererReferences.uiHelper?.showToastNotification?.(msg, 'warning'),
+                onErrorToast: msg => mainRendererReferences.uiHelper?.showToastNotification?.(msg, 'error'),
+                async acceptTransfer({ mode, attachment, sourceIndex, sourceUid, sourceEndpoint: srcEp, insertIndex }) {
+                    const myScope = {
+                        itemType: mainRendererReferences.currentSelectedItemRef?.get?.()?.type || 'agent',
+                        itemId: mainRendererReferences.currentSelectedItemRef?.get?.()?.id || null,
+                        topicId: mainRendererReferences.currentTopicIdRef?.get?.() || null,
+                    };
+                    const srcScope = srcEp?.getScope?.() || {};
+                    const sameConversation = Boolean(
+                        srcEp?.kind === 'message'
+                        && srcEp?.surface === surfaceId
+                        && srcEp?.messageId
+                        && myScope.itemId
+                        && myScope.topicId
+                        && srcScope.itemId === myScope.itemId
+                        && srcScope.topicId === myScope.topicId
+                        && (srcScope.itemType || 'agent') === (myScope.itemType || 'agent')
+                    );
+                    const transferBetweenCmd = mainRendererReferences.messageCommands?.transferAttachmentBetweenMessages;
+                    if (sameConversation && typeof transferBetweenCmd === 'function') {
+                        const res = await transferBetweenCmd({
+                            sourceMessageId: srcEp.messageId,
+                            targetMessageId,
+                            sourceIndex,
+                            sourceUid,
+                            attachment,
+                            insertIndex,
+                            mode,
+                        });
+                        return Boolean(res?.success);
+                    }
+
+                    const prepared = mode === 'copy'
+                        ? cloneAttachmentForCopy(attachment, { targetShape: 'message', preserveHidden: true })
+                        : toMessageAttachment(attachment, { preserveUid: true, preserveHidden: true });
+                    if (!prepared) return false;
+                    const insertCmd = mainRendererReferences.messageCommands?.insertAttachmentsToMessage;
+                    if (typeof insertCmd !== 'function') return false;
+                    const addRes = await insertCmd(targetMessageId, [prepared], {
+                        insertIndex,
+                        preserveUid: true,
+                        preserveHidden: true,
+                        toastMessage: mode === 'copy'
+                            ? '已复制附件到该消息'
+                            : (srcEp?.kind === 'composer' ? '已从输入区移入附件' : '已跨会话转移附件'),
+                    });
+                    if (!addRes?.success) return false;
+                    if (mode === 'move' && typeof srcEp?.removeSource === 'function') {
+                        const removed = await srcEp.removeSource({ sourceIndex, sourceUid });
+                        if (removed === false) {
+                            await mainRendererReferences.messageCommands?.removeAttachmentFromMessage?.(
+                                targetMessageId,
+                                insertIndex,
+                                prepared._clientEditUid
+                            );
+                            return false;
+                        }
+                    }
+                    return true;
+                },
+            };
+        },
+    });
+
+    // --- 用户气泡外部系统文件拖拽支持（阅读态直拖乐观占位落盘 + 编辑态转交事务缓冲） ---
     ownRendererListener(mainRendererReferences.chatMessagesDiv, 'dragover', (e) => {
-        const messageItem = e.target.closest('.message-item.user');
+        if (!carriesExternalFiles(e.dataTransfer)) return;
+        const messageItem = e.target?.closest?.('.message-item.user');
         if (!messageItem) return;
+
+        if (typeof messageItem._vcpActiveEditAttachmentSink === 'function') {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'copy';
+            const editBar = messageItem.querySelector('.message-edit-attachments-bar') || messageItem;
+            editBar.classList.add('drag-over');
+            return;
+        }
 
         const mdContent = messageItem.querySelector('.md-content');
         if (!mdContent) return;
 
+        const messageId = messageItem.dataset.messageId;
+        const history = mainRendererReferences.currentChatHistoryRef?.get?.() || [];
+        const liveMsg = history.find(m => m?.id === messageId) || messageItem._vcpMessageModel;
+        const cmdLock = mainRendererReferences.messageCommands?.isMessageAttachmentLocked?.(messageId);
+        if (isContextCheckpoint(liveMsg) || cmdLock?.locked) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'none';
+            return;
+        }
+
         e.preventDefault();
         e.stopPropagation();
-
-        // 关键修复：显式设置 dropEffect 允许外部文件放置
         e.dataTransfer.dropEffect = 'copy';
 
         if (!mdContent.classList.contains('drag-over')) {
-            console.debug(`[MessageRenderer] Dragover detected on message ${messageItem.dataset.messageId}`);
             mdContent.classList.add('drag-over');
         }
     });
 
     ownRendererListener(mainRendererReferences.chatMessagesDiv, 'dragleave', (e) => {
-        const messageItem = e.target.closest('.message-item.user');
+        const messageItem = e.target?.closest?.('.message-item.user');
         if (!messageItem) return;
+
+        const editBar = messageItem.querySelector('.message-edit-attachments-bar');
+        if (editBar?.classList.contains('drag-over')) {
+            const barRect = editBar.getBoundingClientRect();
+            if (e.clientX <= barRect.left || e.clientX >= barRect.right || e.clientY <= barRect.top || e.clientY >= barRect.bottom) {
+                editBar.classList.remove('drag-over');
+            }
+        }
 
         const mdContent = messageItem.querySelector('.md-content');
         if (!mdContent) return;
 
-        // 仅当鼠标真正离开该容器（而不是进入了它的子元素）时才移除类
         const rect = mdContent.getBoundingClientRect();
         if (e.clientX <= rect.left || e.clientX >= rect.right || e.clientY <= rect.top || e.clientY >= rect.bottom) {
             mdContent.classList.remove('drag-over');
@@ -3089,39 +3725,112 @@ function initializeMessageRenderer(refs) {
     });
 
     ownRendererListener(mainRendererReferences.chatMessagesDiv, 'drop', async (e) => {
-        const messageItem = e.target.closest('.message-item.user');
+        if (!carriesExternalFiles(e.dataTransfer)) return;
+        const messageItem = e.target?.closest?.('.message-item.user');
         if (!messageItem) return;
-
-        const mdContent = messageItem.querySelector('.md-content');
-        if (!mdContent) return;
 
         e.preventDefault();
         e.stopPropagation();
-        mdContent.classList.remove('drag-over');
+        messageItem.querySelector('.message-edit-attachments-bar')?.classList.remove('drag-over');
+        const mdContent = messageItem.querySelector('.md-content');
+        mdContent?.classList.remove('drag-over');
 
+        const files = e.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+
+        // 编辑态：直接汇入当前楼层的草稿附件缓冲会话，保存时一并持久化
+        if (typeof messageItem._vcpActiveEditAttachmentSink === 'function') {
+            await messageItem._vcpActiveEditAttachmentSink(files, { altKey: Boolean(e.altKey) });
+            return;
+        }
+
+        if (!mdContent) return;
         const messageId = messageItem.dataset.messageId;
-        const files = e.dataTransfer.files;
+        const history = mainRendererReferences.currentChatHistoryRef?.get?.() || [];
+        const liveMsg = history.find(m => m?.id === messageId) || messageItem._vcpMessageModel;
+        if (isContextCheckpoint(liveMsg)) {
+            mainRendererReferences.uiHelper?.showToastNotification?.('上下文压缩锚点不支持添加附件', 'warning');
+            return;
+        }
+        const lockState = mainRendererReferences.messageCommands?.isMessageAttachmentLocked?.(messageId);
+        if (lockState?.locked) {
+            mainRendererReferences.uiHelper?.showToastNotification?.(lockState.reason, 'warning');
+            return;
+        }
 
-        console.log(`[MessageRenderer] Drop detected on message ${messageId}. Files count: ${files?.length || 0}`);
+        const insertCmd = mainRendererReferences.messageCommands?.insertAttachmentsToMessage;
+        const api = mainRendererReferences.electronAPI;
+        const selectedItem = mainRendererReferences.currentSelectedItemRef?.get?.();
+        const topicId = mainRendererReferences.currentTopicIdRef?.get?.();
+        const canUseUnifiedPipeline = Boolean(
+            typeof insertCmd === 'function'
+            && selectedItem?.id
+            && topicId
+            && typeof api?.handleFileDrop === 'function'
+        );
 
-        if (files && files.length > 0) {
-            if (mainRendererReferences.messageCommands.processFilesData) {
-                // 使用通用的文件读取管线
-                const processedFiles = await mainRendererReferences.messageCommands.processFilesData(files);
-                const successfulFiles = processedFiles.filter(f => !f.error);
-
-                if (successfulFiles.length > 0) {
-                    mainRendererReferences.messageCommands.addAttachmentsToMessage(messageId, successfulFiles);
-                } else if (processedFiles.length > 0) {
-                    const firstError = processedFiles.find(f => f.error)?.error;
-                    console.error(`[MessageRenderer] All files failed to process: ${firstError}`);
-                    if (mainRendererReferences.uiHelper?.showToastNotification) {
-                        mainRendererReferences.uiHelper.showToastNotification(`读取文件失败: ${firstError}`, 'error');
-                    }
+        if (canUseUnifiedPipeline) {
+            const ownerDoc = messageItem.ownerDocument || document;
+            const mountPendingPlaceholders = (descriptors) => {
+                let hostContainer = mdContent.querySelector(':scope > .message-attachments');
+                let createdHost = false;
+                if (!hostContainer) {
+                    hostContainer = ownerDoc.createElement('div');
+                    hostContainer.className = 'message-attachments';
+                    mdContent.appendChild(hostContainer);
+                    createdHost = true;
                 }
-            } else {
-                console.error('[MessageRenderer] chat manager file capability is unavailable.');
+                const nodes = (Array.isArray(descriptors) ? descriptors : []).map((desc) => {
+                    const card = ownerDoc.createElement('div');
+                    card.className = 'message-attachment-pending-card';
+                    card.setAttribute('aria-busy', 'true');
+                    const spinner = ownerDoc.createElement('span');
+                    spinner.className = 'file-preview-spinner';
+                    const label = ownerDoc.createElement('span');
+                    label.textContent = desc?.name || '正在读取附件…';
+                    card.append(spinner, label);
+                    hostContainer.appendChild(card);
+                    return card;
+                });
+                return () => {
+                    nodes.forEach(n => n.remove());
+                    if (createdHost && hostContainer.children.length === 0) {
+                        hostContainer.remove();
+                    }
+                };
+            };
+
+            const outcome = await ingestDroppedFiles({
+                files,
+                altKey: Boolean(e.altKey),
+                chatAPI: api,
+                agentId: selectedItem.id,
+                topicId,
+                itemType: selectedItem.type || 'agent',
+                doc: ownerDoc,
+                onPendingStart: mountPendingPlaceholders,
+                onItemError: err => mainRendererReferences.uiHelper?.showToastNotification?.(
+                    `读取文件失败: ${err?.error || '未知错误'}`,
+                    'error'
+                ),
+            });
+            if (Array.isArray(outcome?.attachments) && outcome.attachments.length > 0) {
+                await insertCmd(messageId, outcome.attachments, { preserveUid: false });
             }
+            return;
+        }
+
+        if (mainRendererReferences.messageCommands?.processFilesData) {
+            const processedFiles = await mainRendererReferences.messageCommands.processFilesData(files);
+            const successfulFiles = processedFiles.filter(f => !f.error);
+            if (successfulFiles.length > 0) {
+                mainRendererReferences.messageCommands.addAttachmentsToMessage?.(messageId, successfulFiles);
+            } else if (processedFiles.length > 0) {
+                const firstError = processedFiles.find(f => f.error)?.error;
+                mainRendererReferences.uiHelper?.showToastNotification?.(`读取文件失败: ${firstError}`, 'error');
+            }
+        } else {
+            console.error('[MessageRenderer] chat manager file capability is unavailable.');
         }
     });
 
@@ -3476,6 +4185,8 @@ function syncAttachmentVisibilityDom(wrapper, eyeBtn, targetHidden) {
     }
 }
 
+const ATTACHMENT_DRAG_HANDLE_SVG = `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="5.5" cy="3.5" r="1.3"/><circle cx="10.5" cy="3.5" r="1.3"/><circle cx="5.5" cy="8" r="1.3"/><circle cx="10.5" cy="8" r="1.3"/><circle cx="5.5" cy="12.5" r="1.3"/><circle cx="10.5" cy="12.5" r="1.3"/></svg>`;
+
 async function renderAttachments(message, contentDiv) {
     const { electronAPI } = mainRendererReferences;
     if (message.attachments && message.attachments.length > 0) {
@@ -3483,11 +4194,46 @@ async function renderAttachments(message, contentDiv) {
         if (!ownerDocument) throw new TypeError('MessageRenderer attachment projection requires an owning document');
         const attachmentsContainer = ownerDocument.createElement('div');
         attachmentsContainer.classList.add('message-attachments');
+        attachmentsContainer.dataset.vcpAttachmentCleanup = 'true';
+
+        const resolveLiveMessage = () => mainRendererReferences.currentChatHistoryRef?.get?.()?.find?.(m => m.id === message.id)
+            || contentDiv?.closest?.('.message-item')?._vcpMessageModel
+            || message;
+
+        const isContainerSortingLocked = () => {
+            const msgEl = attachmentsContainer.closest?.('.message-item');
+            return Boolean(
+                msgEl?.classList?.contains('streaming')
+                || msgEl?.classList?.contains('thinking')
+                || msgEl?.classList?.contains('editing')
+                || msgEl?.classList?.contains('message-item-editing')
+                || msgEl?.classList?.contains('side-chat-editing')
+                || isContextCheckpoint(resolveLiveMessage())
+                || streamManager?.isMessageActive?.(message.id)
+            );
+        };
+
         message.attachments.forEach((att, index) => {
+            const editUid = ensureAttachmentClientEditUid(att);
             const wrapper = ownerDocument.createElement('div');
             wrapper.classList.add('message-attachment-wrapper');
+            wrapper.tabIndex = 0;
             wrapper.dataset.attachmentIndex = String(index);
-            if (att._clientEditUid) wrapper.dataset.clientEditUid = String(att._clientEditUid);
+            if (editUid) wrapper.dataset.clientEditUid = String(editUid);
+
+            const getLiveIndex = () => {
+                const parsed = Number.parseInt(wrapper.dataset.attachmentIndex, 10);
+                return Number.isInteger(parsed) && parsed >= 0 ? parsed : index;
+            };
+            const getLiveAttachment = () => {
+                const liveMsg = resolveLiveMessage();
+                const list = Array.isArray(liveMsg?.attachments) ? liveMsg.attachments : [];
+                if (editUid) {
+                    const matched = list.find(item => (item?._clientEditUid || item?._fileManagerData?._clientEditUid) === editUid);
+                    if (matched) return matched;
+                }
+                return list[getLiveIndex()] || att;
+            };
 
             const isLiveRef = att.isLiveReference === true || att._fileManagerData?.isLiveReference === true;
             const liveSourcePath = att.sourcePath || att._fileManagerData?.sourcePath || '';
@@ -3496,18 +4242,13 @@ async function renderAttachments(message, contentDiv) {
                 itemId: mainRendererReferences.currentSelectedItemRef?.get?.()?.id || null,
                 topicId: mainRendererReferences.currentTopicIdRef?.get?.() || null,
             });
-            const isMessageMutatingLocked = () => {
-                const msgEl = wrapper.closest?.('.message-item');
-                return Boolean(
-                    msgEl?.classList?.contains('streaming')
-                    || msgEl?.classList?.contains('thinking')
-                    || streamManager?.isMessageActive?.(message.id)
-                );
-            };
+            const isMessageMutatingLocked = () => isContainerSortingLocked();
 
             let attachmentElement;
+            let videoDragHandleBtn = null;
             if (att.type.startsWith('image/')) {
                 attachmentElement = ownerDocument.createElement('img');
+                attachmentElement.draggable = false;
                 attachmentElement.src = att.src;
                 attachmentElement.alt = `附件图片: ${att.name}`;
                 attachmentElement.title = `点击预览或标注编辑: ${att.name}`;
@@ -3515,14 +4256,16 @@ async function renderAttachments(message, contentDiv) {
                 const releaseImageDims = imageHandler.prepareAttachmentImage?.(attachmentElement, att.src);
                 const onImageClick = (e) => {
                     e.stopPropagation();
+                    const liveAtt = getLiveAttachment();
+                    const liveIdx = getLiveIndex();
                     const currentTheme = ownerDocument.body?.classList.contains('light-theme') ? 'light' : 'dark';
                     const editHelper = globalThis.VCPAttachmentEditHelper;
                     if (editHelper?.openImageAttachment) {
                         editHelper.openImageAttachment({
-                            attachment: att,
+                            attachment: liveAtt,
                             targetKind: 'message',
                             messageId: message.id,
-                            attachmentIndex: index,
+                            attachmentIndex: liveIdx,
                             scope: getCurrentScope(),
                             theme: currentTheme,
                             electronAPI,
@@ -3531,11 +4274,12 @@ async function renderAttachments(message, contentDiv) {
                         });
                         return;
                     }
-                    electronAPI.openImageViewer({ src: att.src, title: att.name, theme: currentTheme });
+                    electronAPI.openImageViewer({ src: liveAtt.src || att.src, title: liveAtt.name || att.name, theme: currentTheme });
                 };
                 const onImageContextMenu = (e) => {
                     e.preventDefault(); e.stopPropagation();
-                    electronAPI.showImageContextMenu(att.src);
+                    const liveAtt = getLiveAttachment();
+                    electronAPI.showImageContextMenu(liveAtt.src || att.src);
                 };
                 attachmentElement.addEventListener('click', onImageClick);
                 attachmentElement.addEventListener('contextmenu', onImageContextMenu);
@@ -3550,12 +4294,20 @@ async function renderAttachments(message, contentDiv) {
                 attachmentElement.controls = true;
                 attachmentElement.dataset.audioTitle = att.name || '音频附件';
             } else if (att.type.startsWith('video/')) {
+                wrapper.classList.add('message-attachment-wrapper--video');
                 attachmentElement = ownerDocument.createElement('video');
                 attachmentElement.src = att.src;
                 attachmentElement.controls = true;
                 attachmentElement.style.maxWidth = '300px';
+                videoDragHandleBtn = ownerDocument.createElement('button');
+                videoDragHandleBtn.type = 'button';
+                videoDragHandleBtn.className = 'message-attachment-drag-handle';
+                videoDragHandleBtn.title = '按住拖动调整附件顺序';
+                videoDragHandleBtn.setAttribute('aria-label', '拖动调整视频附件顺序');
+                videoDragHandleBtn.innerHTML = ATTACHMENT_DRAG_HANDLE_SVG;
             } else {
                 attachmentElement = ownerDocument.createElement('a');
+                attachmentElement.draggable = false;
                 attachmentElement.href = att.src;
                 const fileVisual = getAttachmentFileVisualDescriptor(att.name, att.type);
                 const isPythonAttachment = /\.py$/i.test((att.name || '').trim())
@@ -3578,13 +4330,17 @@ async function renderAttachments(message, contentDiv) {
                     // 对 .py/.bat/.ps1/.js 等可执行脚本而言，二次打开可能触发脚本执行。
                     e.stopPropagation();
 
+                    const liveAtt = getLiveAttachment();
+                    const liveIdx = getLiveIndex();
+                    const liveSrc = liveAtt.src || att.src;
+
                     const editHelper = globalThis.VCPAttachmentEditHelper;
                     if (editHelper?.openFileAttachment) {
                         await editHelper.openFileAttachment({
-                            attachment: att,
+                            attachment: liveAtt,
                             targetKind: 'message',
                             messageId: message.id,
-                            attachmentIndex: index,
+                            attachmentIndex: liveIdx,
                             scope: getCurrentScope(),
                             electronAPI,
                             uiHelper: mainRendererReferences.uiHelper,
@@ -3593,10 +4349,10 @@ async function renderAttachments(message, contentDiv) {
                                 await mainRendererReferences.messageCommands.replaceAttachmentInMessage?.(
                                     message.id,
                                     {
-                                        clientEditUid: att._clientEditUid || att._fileManagerData?._clientEditUid,
-                                        attachmentId: att.id || att._fileManagerData?.id,
-                                        src: att.src,
-                                        attachmentIndex: index,
+                                        clientEditUid: editUid || liveAtt._clientEditUid || liveAtt._fileManagerData?._clientEditUid,
+                                        attachmentId: liveAtt.id || liveAtt._fileManagerData?.id,
+                                        src: liveSrc,
+                                        attachmentIndex: getLiveIndex(),
                                     },
                                     updatedFileData
                                 );
@@ -3605,14 +4361,14 @@ async function renderAttachments(message, contentDiv) {
                         return;
                     }
 
-                    if (!att.src.startsWith('file://')) {
-                        console.warn("Cannot open local file attachment", att.src);
+                    if (!liveSrc.startsWith('file://')) {
+                        console.warn("Cannot open local file attachment", liveSrc);
                         return;
                     }
 
                     if (isPythonAttachment) {
                         try {
-                            const result = await electronAPI.openPythonAttachmentInTextEditor?.(att.src);
+                            const result = await electronAPI.openPythonAttachmentInTextEditor?.(liveSrc);
                             if (!result?.success) {
                                 const errorMessage = result?.error || '安全文本编辑器接口不可用';
                                 console.error('[MessageRenderer] Failed to open Python attachment safely:', errorMessage);
@@ -3623,7 +4379,7 @@ async function renderAttachments(message, contentDiv) {
                             mainRendererReferences.uiHelper?.showToastNotification?.(`无法用记事本打开 Python 附件: ${error.message}`, 'error');
                         }
                     } else if (electronAPI.sendOpenExternalLink) {
-                        electronAPI.sendOpenExternalLink(att.src);
+                        electronAPI.sendOpenExternalLink(liveSrc);
                     }
                 };
                 attachmentElement.addEventListener('click', onFileClick);
@@ -3631,6 +4387,14 @@ async function renderAttachments(message, contentDiv) {
                 const iconSpan = ownerDocument.createElement('span');
                 iconSpan.className = 'message-attachment-file-icon';
                 iconSpan.innerHTML = fileVisual.iconMarkup;
+                const liveBadgeEl = mainRendererReferences.uiHelper?.createLiveReferenceBadgeElement?.(ownerDocument, att);
+                if (liveBadgeEl) {
+                    iconSpan.appendChild(liveBadgeEl);
+                    const badgeKind = liveBadgeEl.dataset?.liveRefKind || liveBadgeEl.dataset?.badgeKind;
+                    if (badgeKind) {
+                        wrapper.dataset.liveRef = badgeKind;
+                    }
+                }
                 const nameSpan = ownerDocument.createElement('span');
                 nameSpan.className = 'message-attachment-file-name';
                 let displayName = att.name;
@@ -3653,6 +4417,9 @@ async function renderAttachments(message, contentDiv) {
             }
             if (attachmentElement) {
                 wrapper.appendChild(attachmentElement);
+                if (videoDragHandleBtn && message.attachments.length >= 1) {
+                    wrapper.appendChild(videoDragHandleBtn);
+                }
                 // 添加小眼睛显隐按钮（左键切换上下文显隐，右键直删，左键长按 2 秒蓄力删除）
                 const eyeBtn = ownerDocument.createElement('button');
                 eyeBtn.type = 'button';
@@ -3662,8 +4429,7 @@ async function renderAttachments(message, contentDiv) {
                 eyeBtn.appendChild(eyeIconSpan);
                 eyeBtn.insertAdjacentHTML('beforeend', ATTACHMENT_HOLD_RING_SVG);
 
-                let isHidden = att.hiddenInContext === true;
-                syncAttachmentVisibilityDom(wrapper, eyeBtn, isHidden);
+                syncAttachmentVisibilityDom(wrapper, eyeBtn, att.hiddenInContext === true);
 
                 let visualTimer = null;
                 let deleteTimer = null;
@@ -3685,10 +4451,10 @@ async function renderAttachments(message, contentDiv) {
 
                 const triggerDelete = () => {
                     if (isMessageMutatingLocked()) {
-                        mainRendererReferences.uiHelper?.showToastNotification?.('消息正在生成中，暂时无法移除附件', 'warning');
+                        mainRendererReferences.uiHelper?.showToastNotification?.('消息正在生成或编辑中，暂时无法移除附件', 'warning');
                         return;
                     }
-                    mainRendererReferences.messageCommands.removeAttachmentFromMessage?.(message.id, index);
+                    mainRendererReferences.messageCommands.removeAttachmentFromMessage?.(message.id, getLiveIndex(), editUid);
                 };
 
                 const onPointerDown = (e) => {
@@ -3740,12 +4506,12 @@ async function renderAttachments(message, contentDiv) {
                         return;
                     }
                     toggleBusy = true;
-                    const nextHidden = !isHidden;
+                    const currentlyHidden = eyeBtn.dataset.vcpHidden === 'true';
+                    const nextHidden = !currentlyHidden;
                     try {
-                        const result = await toggleCmd(message.id, index, nextHidden);
+                        const result = await toggleCmd(message.id, getLiveIndex(), nextHidden, editUid);
                         if (result?.success) {
-                            isHidden = result.hiddenInContext === true;
-                            syncAttachmentVisibilityDom(wrapper, eyeBtn, isHidden);
+                            syncAttachmentVisibilityDom(wrapper, eyeBtn, result.hiddenInContext === true);
                         }
                     } finally {
                         toggleBusy = false;
@@ -3780,6 +4546,151 @@ async function renderAttachments(message, contentDiv) {
                 attachmentsContainer.appendChild(wrapper);
             }
         });
+
+        const reorderCmd = mainRendererReferences.messageCommands?.reorderAttachmentsInMessage;
+        const canCrossTransfer = Boolean(
+            message?.role === 'user'
+            && (typeof mainRendererReferences.messageCommands?.insertAttachmentsToMessage === 'function'
+                || typeof mainRendererReferences.messageCommands?.removeAttachmentFromMessage === 'function')
+        );
+
+        const onAttachmentContainerPaste = async (pasteEvent) => {
+            if (message?.role !== 'user') return;
+            if (isContainerSortingLocked() || mainRendererReferences.messageCommands?.isMessageAttachmentLocked?.(message.id)?.locked) {
+                return;
+            }
+            const insertCmd = mainRendererReferences.messageCommands?.insertAttachmentsToMessage;
+            if (typeof insertCmd !== 'function') return;
+            const focusedWrapper = pasteEvent.target?.closest?.('.message-attachment-wrapper');
+            if (!focusedWrapper || !attachmentsContainer.contains(focusedWrapper)) return;
+            const scopeItem = mainRendererReferences.currentSelectedItemRef?.get?.();
+            const scopeTopicId = mainRendererReferences.currentTopicIdRef?.get?.();
+            if (!scopeItem?.id || !scopeTopicId || !pasteEvent.clipboardData) return;
+            const clipItems = Array.from(pasteEvent.clipboardData.items || []);
+            const hasClipFile = clipItems.some(item => item && item.kind === 'file');
+            const clipPlainText = !hasClipFile && typeof pasteEvent.clipboardData.getData === 'function'
+                ? (pasteEvent.clipboardData.getData('text/plain') || '')
+                : '';
+            if (!hasClipFile && clipPlainText.trim().length === 0) return;
+            pasteEvent.preventDefault();
+            pasteEvent.stopPropagation();
+            const outcome = await ingestPastedClipboard({
+                clipboardData: pasteEvent.clipboardData,
+                contextMode: 'explicit-attachment',
+                chatAPI: electronAPI,
+                agentId: scopeItem.id,
+                topicId: scopeTopicId,
+                onItemError: err => mainRendererReferences.uiHelper?.showToastNotification?.(
+                    err?.error || '粘贴附件失败',
+                    'error'
+                ),
+            });
+            if (!outcome?.intercepted) return;
+            if (Array.isArray(outcome.attachments) && outcome.attachments.length > 0) {
+                const parsedIdx = Number.parseInt(focusedWrapper.dataset.attachmentIndex, 10);
+                const insertIndex = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx + 1 : null;
+                await insertCmd(message.id, outcome.attachments, {
+                    insertIndex,
+                    preserveUid: false,
+                });
+            }
+        };
+        attachmentsContainer.addEventListener('paste', onAttachmentContainerPaste);
+
+        let sortableHandle = null;
+        if ((message.attachments.length >= 2 && typeof reorderCmd === 'function')
+            || (message.attachments.length >= 1 && canCrossTransfer)) {
+            const transferCoordinator = canCrossTransfer ? getSharedAttachmentTransferCoordinator() : null;
+            const transferEndpoint = canCrossTransfer ? {
+                endpointKey: `${surfaceId}:msg:${message.id}`,
+                surface: surfaceId,
+                kind: 'message',
+                messageId: message.id,
+                getScope: () => ({
+                    itemType: mainRendererReferences.currentSelectedItemRef?.get?.()?.type || 'agent',
+                    itemId: mainRendererReferences.currentSelectedItemRef?.get?.()?.id || null,
+                    topicId: mainRendererReferences.currentTopicIdRef?.get?.() || null,
+                }),
+                getAttachment: (srcIdx, srcUid) => {
+                    const liveMsg = resolveLiveMessage();
+                    const list = Array.isArray(liveMsg?.attachments) ? liveMsg.attachments : [];
+                    if (srcUid) {
+                        const byUid = list.find(item => (item?._clientEditUid || item?._fileManagerData?._clientEditUid) === srcUid);
+                        if (byUid) return byUid;
+                    }
+                    return list[srcIdx] || message.attachments[srcIdx] || null;
+                },
+                canRemoveSource: () => !isContainerSortingLocked()
+                    && !mainRendererReferences.messageCommands?.isMessageAttachmentLocked?.(message.id)?.locked
+                    && typeof mainRendererReferences.messageCommands?.removeAttachmentFromMessage === 'function',
+                removeSource: async ({ sourceIndex, sourceUid }) => {
+                    const removeCmd = mainRendererReferences.messageCommands?.removeAttachmentFromMessage;
+                    if (typeof removeCmd !== 'function') return false;
+                    const res = await removeCmd(message.id, sourceIndex, sourceUid);
+                    return res?.success !== false;
+                },
+                onCrossDragActiveChange: (active) => {
+                    offscreenWindow?.setEvictionDeferred?.(active);
+                },
+            } : null;
+
+            sortableHandle = mountAttachmentSortable({
+                container: attachmentsContainer,
+                itemSelector: '.message-attachment-wrapper',
+                ignoreSelector: '.message-attachment-eye-btn, .message-attachment-remove-btn, .vcp-audio-button, .vcp-audio-range, .vcp-audio-download',
+                shouldFilter: (_event, itemEl, rawTarget) => {
+                    if (itemEl?.classList?.contains('message-attachment-wrapper--video')) {
+                        return !rawTarget?.closest?.('.message-attachment-drag-handle');
+                    }
+                    return false;
+                },
+                isLocked: isContainerSortingLocked,
+                electronAPI,
+                transferCoordinator,
+                transferEndpoint,
+                onDragStateChange: (isSorting) => {
+                    const msgEl = attachmentsContainer.closest?.('.message-item');
+                    if (!msgEl) return;
+                    if (isSorting) {
+                        msgEl.dataset.vcpAttachmentSorting = 'true';
+                    } else {
+                        delete msgEl.dataset.vcpAttachmentSorting;
+                    }
+                },
+                onReorder: async ({ fromIndex, toIndex, orderedUids }) => {
+                    if (typeof reorderCmd !== 'function') return false;
+                    const result = await reorderCmd(message.id, { fromIndex, toIndex, orderedUids });
+                    if (!result || result.success === false) {
+                        if (result?.error) {
+                            mainRendererReferences.uiHelper?.showToastNotification?.(`调整附件顺序失败: ${result.error}`, 'error');
+                        }
+                        return false;
+                    }
+                    const msgEl = attachmentsContainer.closest?.('.message-item');
+                    const updatedMsg = result.message || resolveLiveMessage();
+                    if (msgEl && updatedMsg) {
+                        msgEl._vcpMessageModel = updatedMsg;
+                        const shellHeight = msgEl.offsetHeight;
+                        const contentHeight = contentDiv.offsetHeight;
+                        if (shellHeight > 0) {
+                            msgEl.dataset.vcpMeasuredHeight = String(shellHeight);
+                            recordKnownMessageHeight(msgEl, {
+                                shellHeight,
+                                contentHeight: contentHeight > 0 ? contentHeight : null,
+                                signature: computeMessageSourceSignature(updatedMsg),
+                            });
+                            applyKnownMessageHeight(msgEl, updatedMsg, mainRendererReferences.chatMessagesDiv);
+                        }
+                    }
+                    return true;
+                },
+            });
+        }
+        attachmentsContainer._vcpAttachmentCleanup = () => {
+            attachmentsContainer.removeEventListener('paste', onAttachmentContainerPaste);
+            sortableHandle?.destroy();
+        };
+
         contentDiv.appendChild(attachmentsContainer);
     }
 }
@@ -3847,7 +4758,7 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
         cleanupToolResultFullContentForRoot(contentDiv);
         contentProcessor.cleanupPreviewsInContent(contentDiv);
         try {
-            imageHandler.setContentAndProcessImages(contentDiv, rawHtml, messageId);
+            setContentAndProcessImages(contentDiv, rawHtml, messageId);
             for (const record of retained) {
                 const replacement = [...contentDiv.querySelectorAll('[data-vcp-animation-island]')]
                     .find(node => node.dataset.vcpAnimationIsland === record.key);
@@ -3880,6 +4791,8 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
         const existingAttachments = contentDiv.querySelector('.message-attachments');
         if (existingAttachments) {
             cleanupChatMedia(existingAttachments);
+            existingAttachments._vcpAttachmentCleanup?.();
+            delete existingAttachments._vcpAttachmentCleanup;
             existingAttachments.querySelectorAll('*').forEach(node => {
                 node._vcpAttachmentCleanup?.();
                 delete node._vcpAttachmentCleanup;
@@ -3990,8 +4903,11 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
     // 同一个 Surface 内，message id 是外层气泡的唯一身份。历史批次、活动流补建
     // 和文件同步可能并发请求渲染；默认复用已挂载节点，禁止生成第二个气泡。
     // 只有显式的离屏 UI 替换流程可以请求创建新节点。
-    const existingMessageDom = renderRoot.querySelector(`.message-item[data-message-id="${message.id}"]`);
+    const existingMessageDom = queryMessageItemById(renderRoot, message.id);
     if (existingMessageDom && renderContext.replaceExisting !== true) {
+        if (floorProjectionEnabled) {
+            applyMessageFloor(existingMessageDom, existingMessageDom.dataset?.messageId ?? message.id, computeFloorMap(currentChatHistory));
+        }
         return existingMessageDom;
     }
 
@@ -4011,6 +4927,9 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         { document: mainRendererReferences.document, window: mainRendererReferences.window }
     );
     applyKnownMessageHeight(messageItem, message, renderRoot, renderContext.expectedShellWidth);
+    if (floorProjectionEnabled) {
+        applyMessageFloor(messageItem, message.id, computeFloorMap(currentChatHistory));
+    }
     renderContext.batchOwned?.add(messageItem);
     // DOM 气泡拥有只用于交互解析的消息快照。JEV 的历史同步可能在右键事件
     // 到达时正处于替换窗口，不能因此让一个仍可见的气泡失去上下文菜单。
@@ -4071,7 +4990,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                 || null;
 
             const isMissingOrGroupAvatar = !avatarUrlToUse
-                || avatarUrlToUse === 'assets/default_avatar.png'
+                || /^assets\/default_avatar(?:_\d)?\.png$/.test(avatarUrlToUse)
                 || (currentSelectedItem?.avatarUrl && avatarUrlToUse === currentSelectedItem.avatarUrl);
             if (isMissingOrGroupAvatar && matchedItem?.avatarUrl) {
                 avatarUrlToUse = matchedItem.avatarUrl;
@@ -4265,7 +5184,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         rawHtml = rawHtml.replace(/viewBox="0 "/g, 'viewBox="0 0 24 24"');
 
         // Synchronously set the base HTML content
-        imageHandler.setContentAndProcessImages(contentDiv, rawHtml, message.id);
+        setContentAndProcessImages(contentDiv, rawHtml, message.id);
         contentDiv._vcpRenderRevision = 1;
         bindLazyTools(contentDiv);
         // 工具卡片的折叠/分组/整轮折叠必须在首帧之前定好。历史加载会先显示基础 DOM
@@ -4533,7 +5452,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
 }
 
 function startStreamingMessage(message, messageItem = null) {
-    const item = messageItem || mainRendererReferences.chatMessagesDiv.querySelector(`.message-item[data-message-id="${message.id}"]`);
+    const item = messageItem || queryMessageItemById(mainRendererReferences.chatMessagesDiv, message?.id);
     if (item) offscreenWindow?.unobserve(item);
     return streamManager.startStreamingMessage(message, messageItem);
 }
@@ -4562,7 +5481,7 @@ async function renderFullMessage(messageId, fullContent, agentName, agentId, opt
     console.debug(`[MessageRenderer renderFullMessage] Rendering full message for ID: ${messageId}`);
     const { chatMessagesDiv: defaultChatMessagesDiv, electronAPI, uiHelper, markedInstance } = mainRendererReferences;
     const chatMessagesDiv = options.root || defaultChatMessagesDiv;
-    const coldItem = chatMessagesDiv.querySelector(`.message-item[data-message-id="${messageId}"]`);
+    const coldItem = queryMessageItemById(chatMessagesDiv, messageId);
     if (coldItem) offscreenWindow?.unobserve(coldItem);
     const currentChatHistoryArray = mainRendererReferences.currentChatHistoryRef.get();
     const currentSelectedItem = mainRendererReferences.currentSelectedItemRef.get();
@@ -4578,28 +5497,13 @@ async function renderFullMessage(messageId, fullContent, agentName, agentId, opt
         message.name = agentName || message.name;
         message.agentId = agentId || message.agentId;
         mainRendererReferences.currentChatHistoryRef.set([...currentChatHistoryArray]);
-
-        // Save history
-        if (options.persistHistory !== false && currentSelectedItem && currentSelectedItem.id && currentTopicIdVal && currentSelectedItem.type === 'group') {
-            if (mainRendererReferences.chatRepository) {
-                try {
-                    await mainRendererReferences.historyMutationAuthority.replace({
-                        itemId: currentSelectedItem.id,
-                        itemType: currentSelectedItem.type,
-                        topicId: currentTopicIdVal,
-                        category: 'non-stream-terminal',
-                    }, currentChatHistoryArray.filter(m => !m.isThinking));
-                } catch (error) {
-                    console.error(`[MR renderFullMessage] FAILED to save GROUP history for ${currentSelectedItem.id}, topic ${currentTopicIdVal}:`, error);
-                }
-            }
-        }
+        // 历史由聊天核心保存（回复的终稿随视图到达），这里只更新画面：窗口不再整份回写群聊历史。
     } else {
         console.warn(`[renderFullMessage] Message ID ${messageId} not found in history. UI will be updated, but history may be inconsistent.`);
         // Even if not in history, we might still want to render it if the DOM element exists (e.g., from a 'thinking' state)
     }
 
-    const messageItem = chatMessagesDiv.querySelector(`.message-item[data-message-id="${messageId}"]`);
+    const messageItem = queryMessageItemById(chatMessagesDiv, messageId);
     if (!messageItem) {
         console.debug(`[renderFullMessage] No DOM element for ${messageId}. History updated, UI skipped.`);
         return; // No UI to update, but history is now consistent.
@@ -4747,10 +5651,10 @@ async function renderFullMessageProjection(messageId, fullContent, agentName, ag
 }
 
 function updateMessageContent(messageId, newContent) {
-    const coldItem = mainRendererReferences.chatMessagesDiv.querySelector(`.message-item[data-message-id="${messageId}"]`);
+    const coldItem = queryMessageItemById(mainRendererReferences.chatMessagesDiv, messageId);
     if (coldItem) offscreenWindow?.unobserve(coldItem);
     const { chatMessagesDiv, markedInstance, globalSettingsRef } = mainRendererReferences;
-    const messageItem = chatMessagesDiv.querySelector(`.message-item[data-message-id="${messageId}"]`);
+    const messageItem = queryMessageItemById(chatMessagesDiv, messageId);
     if (!messageItem) return;
 
     const contentDiv = messageItem.querySelector('.md-content');
@@ -4843,18 +5747,26 @@ function prepareUserMessageText(text) {
  * @param {number} options.initialBatch - Number of latest messages to show first (default: 5)
  * @param {number} options.batchSize - Size of subsequent batches (default: 10)
  * @param {number} options.batchDelay - Delay between batches in ms (default: 100)
+ * @param {boolean} options.replaceExisting - 旧内容（markHistoryStale）留到首批挂载的同一帧再撤
+ * @param {[string, string]|null} options.anchorRange - 续读：首批只画这两条消息之间（从前一条的上一条起），更新的随后接在下面
+ * @param {Function|null} options.resumeReading - 首批挂上后定位到续读位置，返回 false 时照常落底
+ * @param {Function|null} options.onFirstMount - 首批挂上的同一帧调用
  */
 async function renderHistory(history, options = {}) {
     const renderRoot = options.root || mainRendererReferences.chatMessagesDiv;
     cachedShellWidth = renderRoot?.clientWidth || cachedShellWidth;
     renderRoot.setAttribute('data-vcp-projectforge-root', '');
     projectForgeTopicSurface.replaceHistory(renderRoot, history || []);
+    // 让新会话之前先看旧内容是否在等替换：作废旧会话会清掉这个标记。
+    const replaceExisting = options.replaceExisting === true && isHistoryStale(renderRoot);
     const renderSessionId = invalidateRenderSession(renderRoot);
+    const sessionRemovedIds = new Set();
+    if (renderRoot) sessionRemovedIdsByRoot.set(renderRoot, sessionRemovedIds);
     mainRendererReferences.uiHelper.resetChatScrollFollow?.();
     // One presentation boundary per history load, not one animation per card.
     // Reveal the mounted base before time-sliced math; keep layout available
     // for the existing scroll scheduler throughout preparation.
-    renderRoot.dataset.vcpHistoryPresentation = 'preparing';
+    renderRoot.dataset.vcpHistoryPresentation = replaceExisting ? 'stale' : 'preparing';
     const revealFirstBatch = async () => {
         await renderTaskOwner.animationFrame(renderRoot, () => {
             if (!isRenderSessionActive(renderSessionId)) return;
@@ -4864,11 +5776,18 @@ async function renderHistory(history, options = {}) {
 
     try {
         const {
-            initialBatch = 5,
             batchSize = 10,
             batchDelay = 100
         } = options;
-        const lockHistoryPhase = renderRoot === mainRendererReferences.chatMessagesDiv
+        // 续读：首批从锚点的上一条画到多记的那半屏，newerCount 条更新的消息随后接在下面。
+        const indexOf = id => (id ? (history || []).findIndex(message => message?.id === id) : -1);
+        const anchorIndex = indexOf(options.anchorRange?.[0]);
+        const lastIndex = Math.max(anchorIndex, indexOf(options.anchorRange?.[1]));
+        const anchorBatch = anchorIndex < 0 ? 0 : history.length - Math.max(0, anchorIndex - 1);
+        const initialBatch = anchorBatch || (options.initialBatch ?? 5);
+        const newerCount = anchorBatch ? history.length - 1 - lastIndex : 0;
+        const lockHistoryPhase = !anchorBatch
+            && renderRoot === mainRendererReferences.chatMessagesDiv
             && history?.length > initialBatch;
 
         // 核心修复：在开始批量渲染前，只等待一次依赖项。
@@ -4885,6 +5804,8 @@ async function renderHistory(history, options = {}) {
             root: options.root || null,
             deferHeavy: true,
             expectedShellWidth,
+            // 只在第一次挂载时撤旧内容；后面补更早消息的批次沿用同一个上下文。
+            beforeFirstMount: replaceExisting ? () => { if (isHistoryStale(renderRoot)) replaceStaleHistory(renderRoot); } : null,
             onFirstBatchMounted: async () => {
                 if (!isRenderSessionActive(renderSessionId)) return;
                 if (lockHistoryPhase) {
@@ -4898,9 +5819,14 @@ async function renderHistory(history, options = {}) {
                         renderRoot._vcpHistoryPhase = { anchor, spacer, active: true };
                     }
                 }
+                options.onFirstMount?.();
                 // Commit the starting viewport before any first-batch hot-zone decision.
-                mainRendererReferences.uiHelper.scrollToBottom({ immediate: true });
-                await revealFirstBatch();
+                if (!options.resumeReading?.()) {
+                    mainRendererReferences.uiHelper.scrollToBottom({ immediate: true });
+                }
+                if (!replaceExisting) await revealFirstBatch();
+                // 首批已在画面上：告诉调用方可以往后面接内容了（进行中的回复）。
+                options.onFirstBatchMounted?.();
                 // A second frame gives the revealed base content a paint
                 // opportunity before formula compilation starts in microtasks.
                 await renderTaskOwner.animationFrame(renderRoot, () => {});
@@ -4908,14 +5834,14 @@ async function renderHistory(history, options = {}) {
         };
 
         // 如果消息数量很少，直接使用原来的方式渲染
-        if (history.length <= initialBatch) {
+        if (history.length <= initialBatch && !newerCount) {
             return await renderHistoryLegacy(history, renderSessionId, renderContext);
         }
 
         // 若已知尾部少于 initialBatch 条消息的累计实测高度已超 3200px，则 initialBatch 内
         // 更靠上的已淘汰大消息不必先全量挂载再立即回收，直接归入 olderMessages 走冷壳直出。
         let effectiveInitialCount = Math.min(initialBatch, history.length);
-        if (offscreenWindow && expectedShellWidth > 0 && effectiveInitialCount > 2) {
+        if (!anchorBatch && offscreenWindow && expectedShellWidth > 0 && effectiveInitialCount > 2) {
             const liveWidth = renderRoot?.clientWidth || cachedShellWidth || 0;
             let tailHeight = 0;
             let keepCount = 0;
@@ -4953,8 +5879,21 @@ async function renderHistory(history, options = {}) {
         const hitsBeforeInitial = renderHtmlCacheStats.hits;
         const missesBeforeInitial = renderHtmlCacheStats.misses;
         const skipsBeforeInitial = renderHtmlCacheStats.skips;
-        await renderMessageBatch(latestMessages, true, renderSessionId, renderContext);
+        const firstMessages = latestMessages.slice(0, latestMessages.length - newerCount);
+        const newerMessages = latestMessages.slice(firstMessages.length);
+        const firstMounted = await renderMessageBatch(firstMessages, true, renderSessionId, {
+            ...renderContext, anchored: anchorBatch > 0,
+        });
         if (!isRenderSessionActive(renderSessionId)) return;
+        // 接在首批最后一条后面；这期间新发的消息已经在末尾，不会被插到前面。
+        let tail = firstMounted?.at?.(-1) || null;
+        for (let i = 0; i < newerMessages.length; i += 5) {
+            const mounted = await renderMessageBatch(newerMessages.slice(i, i + 5), false, renderSessionId, {
+                ...renderContext, beforeFirstMount: null, onFirstBatchMounted: null, insertAfter: tail,
+            });
+            if (!isRenderSessionActive(renderSessionId)) return;
+            tail = mounted?.at?.(-1) || tail;
+        }
         const initialCacheSignal = {
             hits: renderHtmlCacheStats.hits - hitsBeforeInitial,
             misses: renderHtmlCacheStats.misses - missesBeforeInitial,
@@ -4986,6 +5925,9 @@ async function renderHistory(history, options = {}) {
         mainRendererReferences.uiHelper.scrollToBottom({ immediate: !!renderRoot._vcpHistoryPhase?.active });
         console.debug(`[MessageRenderer] 所有 ${history.length} 条消息渲染完成`);
     } finally {
+        if (renderRoot && sessionRemovedIdsByRoot.get(renderRoot) === sessionRemovedIds) {
+            sessionRemovedIdsByRoot.delete(renderRoot);
+        }
         // Retain the final spacer height until navigation, but stop adjusting it.
         if (isRenderSessionActive(renderSessionId) && renderRoot._vcpHistoryPhase) {
             renderRoot._vcpHistoryPhase.active = false;
@@ -5051,9 +5993,15 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
     if (!isRenderSessionActive(renderSessionId)) return;
 
     const renderRoot = renderContext.root || mainRendererReferences.chatMessagesDiv;
+    const batchHistoryAtBuild = floorProjectionEnabled
+        ? mainRendererReferences.currentChatHistoryRef.get()
+        : null;
     const batchOwned = new Set();
     const context = { ...renderContext, batchOwned };
     const build = async msg => {
+        if (msg?.id !== undefined && msg?.id !== null && sessionRemovedIdsByRoot.get(renderRoot)?.has(String(msg.id))) {
+            return null;
+        }
         try { return await renderMessage(msg, true, false, renderSessionId, context); }
         catch (error) { console.error(`Failed to render message ${msg.id}:`, error); return null; }
     };
@@ -5077,21 +6025,32 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
             const seen = new Set();
             // Resolve each slot at commit. Until now a borrowed node remained
             // connected and a cancelled batch could not steal a stream's DOM.
+            const removedIds = sessionRemovedIdsByRoot.get(renderRoot);
             for (const snapshot of snapshots) {
                 if (!snapshot) continue;
                 const id = snapshot.dataset.messageId;
-                if (seen.has(id)) continue;
-                const live = renderRoot.querySelector(`.message-item[data-message-id="${escapeCssAttributeValue(id)}"]`);
+                if (seen.has(id) || removedIds?.has(String(id))) continue;
+                const live = queryMessageItemById(renderRoot, id);
                 const el = live || (batchOwned.has(snapshot) ? snapshot : null);
                 if (!el) continue;
                 seen.add(id);
                 mounted.push(el);
                 fragment.appendChild(el);
             }
+            context.beforeFirstMount?.();
             let before = context.prependHistory ? renderRoot.firstChild : null;
             while (before === renderRoot._vcpHistoryPhase?.spacer
                 || before?.classList?.contains('topic-timestamp-bubble')) before = before.nextSibling;
+            if (context.insertAfter?.parentNode === renderRoot) before = context.insertAfter.nextSibling;
             renderRoot.insertBefore(fragment, before);
+            // 续读首批只有一屏多，按占位高度算会不够滚到原位置。
+            if (context.anchored) layoutAtRealHeight(renderRoot);
+            if (floorProjectionEnabled) {
+                const historyAtCommit = mainRendererReferences.currentChatHistoryRef.get();
+                if (historyAtCommit !== batchHistoryAtBuild) {
+                    projectFloorNumbers(renderRoot, historyAtCommit);
+                }
+            }
             if (context.prependHistory && renderRoot._vcpHistoryPhase?.active) {
                 mainRendererReferences.uiHelper.scrollToBottom({ immediate: true });
             }
@@ -5263,8 +6222,12 @@ const messageRenderer = {
     renderFullMessage,
     renderFullMessageProjection,
     clearChat,
+    markHistoryStale,
+    isHistoryStale,
     removeMessageById,
     updateMessageContent, // Expose the new function
+    inspectMessageContextVisibility,
+    setMessageContextItemsVisibility,
     refreshLayoutDependentState,
     extractSpeakableTextFromContentElement,
     clearRenderHtmlCache,
@@ -5294,7 +6257,7 @@ const messageRenderer = {
         ...renderHtmlCacheStats
     }),
     updateMessageUI: async (messageId, updatedMessage, root = mainRendererReferences.chatMessagesDiv) => {
-        const existingMessageDom = root?.querySelector?.(`.message-item[data-message-id="${messageId}"]`);
+        const existingMessageDom = queryMessageItemById(root, messageId);
         if (!existingMessageDom) return;
         const newMessageDom = await renderMessage(
             updatedMessage,
@@ -5306,6 +6269,13 @@ const messageRenderer = {
         if (newMessageDom) {
             cleanupMessageDomResources(existingMessageDom, messageId);
             existingMessageDom.replaceWith(newMessageDom);
+            if (floorProjectionEnabled) {
+                applyMessageFloor(
+                    newMessageDom,
+                    messageId,
+                    computeFloorMap(mainRendererReferences.currentChatHistoryRef.get())
+                );
+            }
             // 重新观察
             observeRenderedMessage(newMessageDom);
             // 运行后续处理 logic
@@ -5317,7 +6287,7 @@ const messageRenderer = {
     },
     isMessageInitialized: (messageId, root = mainRendererReferences.chatMessagesDiv) => {
         // Check if message exists in DOM or is being tracked by streamManager
-        const messageInDom = root?.querySelector?.(`.message-item[data-message-id="${messageId}"]`);
+        const messageInDom = queryMessageItemById(root, messageId);
         if (messageInDom) return true;
 
         // Also check if streamManager is tracking this message

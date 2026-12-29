@@ -23,6 +23,7 @@ const VTRADE_RESUME_MS = 15000;
 const { clampGameAgentConfig, GAME_TURN_MAX_OUTPUT_TOKENS } = require('../game/gameRuntime');
 const gameWindows = new Map();
 const LOCAL_GAMES = Object.freeze({
+    magicDiceDuel: { title: '魔骰决斗', page: 'Gamemodules/magic-dice-duel/index.html' },
     neon: { title: 'VCP Neon Striker', page: 'Gamemodules/vcp-neon-game/index.html' },
     forgeTax: { title: 'ForgeTax · 锻造模拟器', page: 'Gamemodules/forge-tax/index.html' },
     srpg: { title: 'Tavern-SRPG · 万缕千丝战棋战术沙盘', page: 'Gamemodules/srpg/index.html' },
@@ -47,6 +48,10 @@ async function openGame(gameId) {
         await feature.orchestrator?.syncRoster().catch(error => console.warn('[VTrade] 同步 Agent 名单失败:', error?.message || error));
         await feature.window.open(feature.client);
         feature.orchestrator?.start({ windowOpen: feature.window.isOpen });
+        return { success: true, gameId };
+    }
+    if (gameId === 'magicDiceDuel') {
+        await require('../../Gamemodules/magic-dice-duel/service.cjs').openWindow();
         return { success: true, gameId };
     }
     if (gameId === 'forgeTax') {
@@ -117,24 +122,76 @@ async function openGame(gameId) {
     }
 }
 
+/**
+ * 发出一次游戏决策请求并读完响应。成员通过工具出牌或下单，回复正文不保存；这里只关心请求是否成功。
+ * 等响应头与两段数据之间各限时一次，工具审批挂着时只续期。
+ */
+async function sendGameRequest({ transport, body, name }) {
+    const { CHAT_STREAM_TIMEOUT_MS, getChatStreamDispatcher } = require('../chat/sleepStreamIdle');
+    const { readChatHttpError, chatResponseError } = require('../chatRequestError');
+    const { isWaitingForToolApproval } = require('../../Groupmodules/streamWatchdog');
+    const controller = new AbortController();
+    const quiet = new Error(`游戏请求已中止：连续 ${Math.round(CHAT_STREAM_TIMEOUT_MS / 1000)} 秒没有收到 VCP 的数据。`);
+    let timer = null;
+    const touch = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => (isWaitingForToolApproval(name) ? touch() : controller.abort(quiet)), CHAT_STREAM_TIMEOUT_MS);
+    };
+    touch();
+    try {
+        const response = await fetch(transport.url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${transport.apiKey}` },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+            dispatcher: getChatStreamDispatcher({ hasBodyWatchdog: body.stream === true }),
+        });
+        if (!response.ok) throw new Error((await readChatHttpError(response)).error);
+        if (body.stream !== true) {
+            await response.json();
+            return;
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (!done) touch();
+            buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = done ? '' : lines.pop();
+            for (const line of lines) {
+                const data = line.startsWith('data: ') ? line.slice(5).trim() : '';
+                if (!data || data === '[DONE]') continue;
+                let chunk;
+                try { chunk = JSON.parse(data); } catch { continue; }
+                const failure = chatResponseError(chunk);
+                if (failure) {
+                    await reader.cancel().catch(() => {});
+                    throw failure;
+                }
+            }
+            if (done) return;
+        }
+    } catch (error) {
+        throw controller.signal.aborted ? quiet : error;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 function configureRuntime({ gameService, groupChat, loadAgent, listAgents, listModels }) {
     listGameAgents = listAgents;
     if (typeof listModels === 'function') listGameModels = listModels;
     if (gameRuntime) return gameRuntime;
     const { GameRuntime } = require('../game/gameRuntime');
+    // 游戏决策不属于群聊的回复事务：不进历史、不通知窗口、不占话题，自己发这一次请求。
     const runAgent = async ({ groupId, topicId, agentId, invitePrompt }, agentLoader = loadAgent) => {
-        let requestError = null;
-        await groupChat.handleInviteAgentToSpeak(
-            groupId, topicId, agentId,
-            event => {
-                if (event.error || event.interrupted) {
-                    requestError = new Error(String(event.error || '游戏请求已中止。'));
-                }
-            },
-            agentLoader,
-            { invitePrompt, skipSummary: true },
-        );
-        if (requestError) throw requestError;
+        const { buildGroupSpeakerRequest } = require('../../Groupmodules/groupRequest');
+        await sendGameRequest(await buildGroupSpeakerRequest({
+            groupId, topicId, agentId, invitePrompt,
+            replyId: `msg_group_invited_${groupId}_${topicId}_${agentId}_${Date.now()}`,
+        }, { groupChat, loadAgent: agentLoader }));
     };
     gameRuntime = new GameRuntime({
         gameService, groupChat, loadAgent,

@@ -10,7 +10,6 @@ import { defineChatTabType } from '../ui-system/side-pane/tab-types/chat.js';
 import { defineCodeViewerTabType } from '../ui-system/side-pane/tab-types/code-viewer.js';
 import { defineBrowserTabType } from '../ui-system/side-pane/tab-types/browser.js';
 import { defineTerminalTabType } from '../ui-system/side-pane/tab-types/terminal.js';
-import { normalizeTerminalId, terminalTab, terminalTabId } from '../ui-system/side-pane/terminalTabIds.js';
 import { createTerminalPoolEntries } from '../ui-system/side-pane/terminalPoolEntries.js';
 import { defineToolOutputTabType } from '../ui-system/side-pane/tab-types/tool-output.js';
 import { definePlanDetailTabType } from '../ui-system/side-pane/tab-types/plan-detail.js';
@@ -26,6 +25,7 @@ export function initWorkspaceSidePane({
     chatManager,
     uiHelper,
     createRenderer,
+    createBrowserShareDelivery,
     settingsRef,
     selectedItemRef,
     topicIdRef,
@@ -36,7 +36,7 @@ export function initWorkspaceSidePane({
     if (!root) return null;
 
 
-    const sideChat = createSideChatWiring({ doc, win, chatAPI, chatRepository, chatManager, uiHelper, createRenderer, selectedItemRef, topicIdRef, historyRef, getController: () => controller });
+    const sideChat = createSideChatWiring({ doc, win, chatAPI, chatRepository, chatManager, uiHelper, createRenderer, selectedItemRef, topicIdRef, historyRef, settingsRef, getController: () => controller });
     const controller = createSidePaneController({
         root,
         resizerHandle,
@@ -63,7 +63,7 @@ export function initWorkspaceSidePane({
 
     const deps = { document: doc, window: win, chatAPI, sidePaneController: controller, uiHelper };
     const codeViewer = defineCodeViewerTabType(deps);
-    const browser = defineBrowserTabType(deps);
+    const browser = defineBrowserTabType({ ...deps, createShareDelivery: createBrowserShareDelivery });
     const toolOutput = defineToolOutputTabType(deps);
     const planDetail = definePlanDetailTabType({ ...deps, historyRef, openProjectForge });
     const modelTrajectory = defineModelTrajectoryTabType({ ...deps, selectedItemRef, topicIdRef, chatManager });
@@ -74,45 +74,25 @@ export function initWorkspaceSidePane({
         win,
         chatAPI,
         controller,
-        openModelTrajectory: (options = {}) => modelTrajectory.provider.openModelTrajectoryTab(options)
+        openModelTrajectory: (options = {}) => modelTrajectory.provider.openModelTrajectoryTab(options),
+        syncModelTrajectoryTurn: (options = {}) => (
+            modelTrajectory.provider.isLoaded()
+                ? modelTrajectory.provider.syncTrajectoryTurn(options)
+                : false
+        )
     }));
-    const terminalType = defineTerminalTabType({ ...deps, onOpenUrl: url => browser.provider.openBrowserTab({ url, forceNew: true }) });
-    // 新标签页里列出终端池的 Agent 终端，关掉的标签从这里重开；用户打开终端后开始跟踪
-    const terminalPool = createTerminalPoolEntries({
-        chatAPI,
-        registerEntry: entry => controller.registerOpenTabEntry(entry),
-        openTerminal: terminalId => terminalType.provider.openTerminalTab({ terminalId }),
-        // 在后台补上、还没挂载过的标签收不到终端退出通知；终端回收时在这里关掉它（当前标签不动）
-        onTerminalGone: terminalId => {
-            const tabId = terminalTabId(terminalId);
-            const snapshot = controller.getSnapshot();
-            if (controller.getTabHandle(tabId) || snapshot.activeTabId === tabId) return;
-            if (snapshot.tabs.some(tab => tab.id === tabId)) controller.closeTab(tabId);
-        },
-    });
+    const terminalPool = createTerminalPoolEntries({ chatAPI });
     subscriptions.add(terminalPool);
-    const terminal = Object.freeze({ ...terminalType, entry: { ...terminalType.entry, open: () => { terminalPool.ensureWatching(); return terminalType.entry.open(); } } });
+    const terminal = defineTerminalTabType({
+        ...deps, terminalPool,
+        onOpenUrl: url => browser.provider.openBrowserTab({ url, forceNew: true }),
+    });
     for (const definition of [defineNotificationsTabType(), defineChatTabType({ provider: sideChat.provider, openSideChat: sideChat.openSideChat, onClosed: sideChat.onTabClosed, requestClose: sideChat.requestTabClose, canOpen: () => controller.getSnapshot().parent?.itemType === 'agent' }), codeViewer, browser, terminal, toolOutput, planDetail, modelTrajectory, appearance]) {
         controller.registerTabType(definition);
     }
     const offTerminalView = chatAPI?.onTerminalViewRequest?.(async request => {
         try {
-            // 终端池里每个终端一个标签，请求带着终端编号
-            const terminalId = normalizeTerminalId(request.terminalId);
-            const tabId = terminalTabId(terminalId);
-            terminalPool.ensureWatching();
-            // Agent 跑命令时（open）：已经开着终端标签就把这个终端的标签在后台补上，不抢用户当前标签；
-            // 一个终端标签都没有时照旧打开它
-            if (request.action === 'open' && !controller.getTabHandle(tabId)
-                && controller.getSnapshot().tabs.some(tab => tab.kind === 'terminal')) {
-                await controller.restoreTabs([terminalTab(terminalId)]);
-                await chatAPI.terminalViewResponse({ requestId: request.requestId, success: true, data: { tabId, background: true } });
-                return;
-            }
-            // 已挂载的标签直接复用，不因每条 AI 命令抢走用户当前标签与焦点。
-            const handle = controller.getTabHandle(tabId) || await terminal.provider.openTerminalTab({ terminalId });
-            if (!handle?.getSessionId?.()) throw new Error('侧栏终端未能连接。');
-            const data = await handle.handleTerminalRequest(request);
+            const data = await terminal.provider.handleRequest(request);
             await chatAPI.terminalViewResponse({ requestId: request.requestId, success: true, data });
         } catch (error) {
             await chatAPI.terminalViewResponse({ requestId: request.requestId, success: false, error: error.message });
@@ -139,8 +119,20 @@ export function initWorkspaceSidePane({
     });
     if (typeof unsubscribeBrowserShortcut === 'function') subscriptions.add({ dispose: unsubscribeBrowserShortcut });
     subscriptions.add(createSidePaneWorkspaceServices({ doc, win, chatAPI, chatManager, uiHelper, historyRef, controller, codeViewerProvider: codeViewer.provider, toolOutputProvider: toolOutput.provider, planDetailProvider: planDetail.provider }));
-    subscriptions.add(createSidePaneLauncherWiring({ doc, win, chatAPI, chatManager, uiHelper, selectedItemRef, controller }));
-    subscriptions.add(createSidePaneHostBindings({ win, chatAPI, uiHelper, chatManager, selectedItemRef, topicIdRef, toggleChatBtn, controller, restoreSessions: sideChat.restoreSessions }));
+    const openNewsUrl = async url => {
+        const parsed = new URL(url);
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('无效新闻链接');
+        controller.setVisible(true);
+        const handle = await browser.provider.openBrowserTab({ url: parsed.href, forceNew: true });
+        if (!handle) throw new Error('浏览器不可用');
+        return true;
+    };
+    const offNews = chatAPI?.onNewsOpenArticle?.(url => {
+        void openNewsUrl(url).catch(() => uiHelper?.showToastNotification?.('无法在侧栏打开新闻', 'warning'));
+    });
+    if (typeof offNews === 'function') subscriptions.add({ dispose: offNews });
+    subscriptions.add(createSidePaneLauncherWiring({ doc, win, chatAPI, chatManager, uiHelper, selectedItemRef, controller, openNewsUrl }));
+    subscriptions.add(createSidePaneHostBindings({ win, terminalPool, chatAPI, uiHelper, chatManager, selectedItemRef, topicIdRef, toggleChatBtn, controller, restoreSessions: sideChat.restoreSessions }));
     // 标签类型都登记完才能认出存档里的标签；放在宿主同步 setParent 之后，存档直接按当前对话投影，
     // 不会先展开、挂上上次话题的激活标签，再被 setParent 收起
     controller.restoreLayout();

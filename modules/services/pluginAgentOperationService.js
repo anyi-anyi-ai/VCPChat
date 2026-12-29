@@ -370,6 +370,34 @@ class PluginAgentOperationService {
         return winner;
     }
 
+    // direct 插件提交修改意图；话题来自宿主上下文，不能从工具参数反推调用身份。
+    async updateAssistantHistory(filePath, caller, transform) {
+        const queue = this.historyMutationQueue;
+        if (!queue.core) throw new Error('聊天核心不可用');
+        const group = Boolean(caller?.groupId || caller?.ownerType === 'group');
+        const itemId = validateId(group ? caller.groupId || caller.ownerId : caller?.agentId || caller?.ownerId, 'ownerId');
+        const topicId = validateId(caller?.topicId || caller?.currentTopicId, 'topicId');
+        const agentId = group ? validateId(caller.agentId, 'agentId') : itemId;
+        if (path.relative(queue.getHistoryPath(itemId, topicId), path.resolve(filePath)) !== '') {
+            throw new Error('UpdateHistory 仅允许当前话题');
+        }
+        let pinned;
+        await queue.mutate({ itemId, topicId, itemType: group ? 'group' : 'agent' }, history => {
+            // 冲突重算仍指向第一次命中的消息；不能把替换悄悄转移到另一条相似消息。
+            for (const entry of history) {
+                if (entry?.role !== 'assistant' || typeof entry.content !== 'string') continue;
+                if ((group || entry.agentId) && entry.agentId !== agentId) continue;
+                if (pinned && (entry.id !== pinned.id || entry.content !== pinned.content || !pinned.id)) continue;
+                const next = transform(entry.content);
+                if (typeof next !== 'string') continue;
+                pinned ??= { id: entry.id, content: entry.content };
+                entry.content = next;
+                return history;
+            }
+            throw new Error(pinned ? '目标消息已变化，请重新确认' : '未找到可替换的本人发言');
+        }, { requireExisting: true });
+    }
+
     async resolveOwnerByTopicId(topicId, requestedType = null) {
         const validTopicId = validateId(topicId, 'topic_id');
         const owners = await this.listAllOwners(requestedType);
@@ -521,15 +549,21 @@ class PluginAgentOperationService {
                     throw new TypeError('同步 Agent Topic DTO 无效。');
                 }
                 const previous = byId.get(dto.id);
+                const nextUnread = dto.unread ?? previous?.unread ?? false;
                 const next = {
                     ...(previous || {}),
                     id: dto.id,
                     name: dto.name,
                     createdAt: dto.createdAt,
                     locked: dto.locked ?? previous?.locked ?? true,
-                    unread: dto.unread ?? previous?.unread ?? false,
+                    unread: nextUnread,
                     creatorSource: previous?.creatorSource ?? 'ui',
                 };
+                if (nextUnread) {
+                    next.unreadSource = previous?.unreadSource || 'sync';
+                } else {
+                    delete next.unreadSource;
+                }
                 byId.set(dto.id, next);
             }
             const nextTopics = [...byId.values()]
@@ -890,7 +924,7 @@ class PluginAgentOperationService {
             const historyFile = this.historyMutationQueue.getHistoryPath(agent.id, topicId);
             if (existing) {
                 if (!await fs.pathExists(historyFile)) throw new Error('派工话题历史不存在，未重建');
-                return { scope, topic: existing };
+                return { scope, topic: existing, replayed: true };
             }
             if (!await fs.pathExists(historyFile)) {
                 await this.historyMutationQueue.replace(scope, []);
@@ -900,6 +934,7 @@ class PluginAgentOperationService {
             const timestamp = Date.now();
             const topic = {
                 id: topicId, name: title, createdAt: timestamp, unread: true,
+                unreadSource: 'plugin',
                 creatorSource: 'plugin:TopicSponsor',
                 _creator: { agentName: speaker.name, agentId: speaker.id, timestamp },
                 taskDispatch: { key, fingerprint, sourceTopicId: sourceId },
@@ -918,6 +953,9 @@ class PluginAgentOperationService {
         if (command === 'ReadTopicContent') throw new Error('历史读取已迁移至 TopicMemo.GetTopicContent');
         if (command === 'ListUnlockedTopics' || command === 'ReadUnlockedTopics') {
             throw new Error('手动话题锁已退役；请使用 TopicMemo.ListTopics 发现话题，并按 ID 点读所需正文');
+        }
+        if (['RegisterVirtualTopic','ListVirtualTopics','ReadInbox','AckInbox','UnregisterVirtualTopic'].includes(command)) {
+            return require('./virtualTopics').control({ ...args, command });
         }
         this.assertCommand('topic', command);
         if (command === 'ReplyToTopic' && args.mode === 'new_topic') {
@@ -965,6 +1003,7 @@ class PluginAgentOperationService {
                 createdAt: timestamp,
 
                 unread: true,
+                unreadSource: 'plugin',
                 creatorSource: 'plugin:TopicSponsor',
                 _creator: { agentName: agent.name, agentId: agent.id, timestamp },
                 ...(flowlockRequest ? { flowlockRequest } : {}),
@@ -972,6 +1011,8 @@ class PluginAgentOperationService {
             const initialMessage = pluginMessage(agent, args.initial_message, agent.name, {
                 topicCreator: agent.name,
                 creatorAgentId: agent.id,
+                // CreateFlowlockTopic 创建后会立即以 [系统提示:] 心流唤醒，首条留言即为本轮真实意图。
+                ...(flowlockRequest ? { isPluginIntent: true } : {}),
             });
             await this.historyMutationQueue.replace(
                 { itemId: agent.id, itemType: 'agent', topicId },

@@ -1,6 +1,6 @@
 /* side-chat/persistence.js
- * Owns side-chat metadata, composer drafts, history loading and save retries.
- * The mounted conversation is the source for edits made after a failed save.
+ * Owns side-chat metadata, composer drafts and history loading.
+ * Replies are saved by the chat core; this file never writes history.
  */
 'use strict';
 
@@ -9,8 +9,6 @@ export function createSideChatPersistence({
     chatCapabilities,
     descriptor,
     doc,
-    persistenceBadge,
-    repository,
     statusText,
     textarea,
     updateComposerState,
@@ -35,7 +33,6 @@ export function createSideChatPersistence({
     }
     function persistMetadata() { return trackWrite(persistMetadataNow); }
     function saveComposerInput() { return trackWrite(saveComposerInputNow); }
-    function retryPersistence() { return trackWrite(retryPersistenceNow); }
     const metadataErrorText = '信息未保存 · 点击重试';
     const draftErrorText = '草稿未保存 · 点击重试';
     let metadataSaveFailed = false;
@@ -174,59 +171,6 @@ export function createSideChatPersistence({
         win?.removeEventListener?.('blur', flushInputSave);
     });
 
-    async function retryPersistenceNow() {
-        if (!store.hasUnsavedChanges) return { ok: true, message: '无未保存的历史' };
-        if (store.isDeletingMessage || store.isSavingMessageEdit) {
-            const error = store.isSavingMessageEdit ? '正在保存编辑，请稍后重试。' : '正在保存删除，请稍后重试。';
-            updateStatus(error, 'error');
-            return { ok: false, error };
-        }
-        updateStatus('正在重试保存...');
-        try {
-            // The side conversation remains editable after a failed save. Its
-            // live history owns later edits/deletions, including deletion of all
-            // messages; the failure snapshot is only a fallback without a view.
-            const liveHistory = getConversation()?.historyRef?.get?.();
-            let targetHistory = Array.isArray(liveHistory) ? liveHistory : store.pendingSaveHistory;
-            if (!Array.isArray(targetHistory)) {
-                const histRes = await repository.getHistory(descriptor.child.itemId, 'agent', descriptor.child.topicId);
-                targetHistory = Array.isArray(histRes) ? histRes : histRes?.history;
-                if (!Array.isArray(targetHistory)) throw new Error(histRes?.error || '读取辅助对话历史失败');
-            }
-            const saveRes = await repository.saveHistory(
-                descriptor.child.itemId,
-                'agent',
-                descriptor.child.topicId,
-                targetHistory
-            );
-            if (!(saveRes && (saveRes.success === false || saveRes.error))) {
-                store.hasUnsavedChanges = false;
-                store.pendingSaveHistory = null;
-                store.lastPersistenceError = null;
-                if (getConversation()?.historyRef?.set) {
-                    getConversation().historyRef.set(targetHistory);
-                }
-                persistenceBadge.hidden = true;
-                updateStatus('保存成功');
-                return { ok: true };
-            } else {
-                updateStatus(`重试保存失败：${saveRes?.error || '未知错误'}`, 'error');
-                return { ok: false, error: saveRes?.error };
-            }
-        } catch (err) {
-            updateStatus(`重试保存失败：${err.message}`, 'error');
-            return { ok: false, error: err.message };
-        }
-    }
-
-    function discardUnsaved() {
-        store.hasUnsavedChanges = false;
-        store.pendingSaveHistory = null;
-        store.lastPersistenceError = null;
-        persistenceBadge.hidden = true;
-        updateStatus('就绪');
-    }
-
     async function loadHistoryFn() {
         updateStatus('正在加载历史...');
         updateEmptyState({ historyPending: true });
@@ -278,5 +222,5 @@ export function createSideChatPersistence({
     statusText.addEventListener('keydown', onStatusKeydown);
     disposeCleanups.push(() => statusText.removeEventListener('keydown', onStatusKeydown));
 
-    return Object.freeze({ drain, needsSnapshotRefresh, refreshSnapshot, persistMetadata, saveComposerInput, scheduleInputSave, flushInputSave, retryPersistence, discardUnsaved, loadHistoryFn, dispose() { flushInputSave(); disposeCleanups.splice(0).forEach(fn => { try { fn(); } catch {} }); } });
+    return Object.freeze({ drain, needsSnapshotRefresh, refreshSnapshot, persistMetadata, saveComposerInput, scheduleInputSave, flushInputSave, loadHistoryFn, dispose() { flushInputSave(); disposeCleanups.splice(0).forEach(fn => { try { fn(); } catch {} }); } });
 }

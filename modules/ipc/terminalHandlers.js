@@ -1,7 +1,6 @@
 // modules/ipc/terminalHandlers.js
-// 侧栏「终端」标签的主进程桥。它不自带 shell，而是把 VCPChat 自带的终端（PowerShellExecutor 插件的 PTY 会话，
-// 即托盘「终端」与 AI 工具 PowerShellExecutor 共用的那一个）镜像到主窗口侧栏：
-// - 输出同时送往终端窗口和侧栏；侧栏里的输入 / 调整大小直接落到同一个 PTY。
+// 侧栏「终端」标签按编号连接执行器，独立窗口只镜像当前选中的终端。
+// - Windows 使用 PowerShell 终端池，其他平台的 PTYShellExecutor 仍使用单个会话。
 // - 仅放行主窗口页面（与 Git / 源码侧栏同样按调用页面 URL 校验）。
 // - 会话归属于创建镜像的 webContents：页面销毁 / 刷新时只取消镜像，不结束终端会话（它可能正被 AI 使用）。
 // - 「跳转到工作区」只接收 workspaceId，路径由主进程按工作区列表解析。
@@ -51,8 +50,8 @@ const COMMAND_RUN_STORE_PATH = process.platform !== "win32" && fs.existsSync(PTY
 
 const MAX_VIEWS = 8;
 const MAX_WRITE_CHARS = 1024 * 1024;
-const MIN_COLS = 2;
-const MIN_ROWS = 1;
+const MIN_COLS = 20;
+const MIN_ROWS = 2;
 const MAX_COLS = 500;
 const MAX_ROWS = 200;
 const RUN_NOTIFY_INTERVAL_MS = 120;
@@ -69,9 +68,8 @@ const views = new Map();
 const trackedSenders = new WeakMap(); // sender → 取消离开登记
 /** @type {Map<Electron.WebContents, { refs: number, unsubscribe: Function, pending: Map<string, object>, timer: NodeJS.Timeout|null }>} */
 const runWatchers = new Map();
-// 终端池新建、回收终端时推给页面（terminal:pool-changed），页面第一次 terminal:list 时开始
+// 分配、用途变更、结束和回收均推送完整列表，同一时间段内合并。
 const poolWatchers = new Map(); // sender → 取消订阅
-const POOL_LIST_CHANGES = new Set(['created', 'removed']);
 
 const isAllowedSender = createApplicationSenderGuard({ getMainWebContents: () => resolveWindowWebContents(getMainWindow) });
 
@@ -97,15 +95,6 @@ function detachView(view) {
         view.detach();
     } catch (_error) {
         // 已取消
-    }
-    // 用户接管的 Agent 终端，最后一个视图关掉就交还终端池
-    if (view.terminalId !== 'user' && ![...views.values()].some(other => other.terminalId === view.terminalId)) {
-        try {
-            const executor = loadExecutor();
-            if (typeof executor.releaseTerminalHold === 'function') executor.releaseTerminalHold(view.terminalId);
-        } catch (_error) {
-            // 执行器不可用时没有可交还的终端
-        }
     }
 }
 
@@ -159,8 +148,8 @@ function stopPoolWatcher(sender) {
 function startPoolWatcher(sender, executor) {
     if (poolWatchers.has(sender) || typeof executor.subscribeTerminalPool !== 'function') return;
     let timer = null;
-    const unsubscribe = executor.subscribeTerminalPool((change) => {
-        if (!POOL_LIST_CHANGES.has(change?.reason) || timer) return;
+    const unsubscribe = executor.subscribeTerminalPool(() => {
+        if (timer) return;
         timer = setTimeout(() => {
             timer = null;
             try { safeSend(sender, 'terminal:pool-changed', executor.listTerminalStates()); } catch (_error) { /* 执行器已清理 */ }
@@ -205,7 +194,7 @@ function resolveWorkspacePath(workspaceId) {
 }
 
 // 终端窗口用的是 PowerShell（Windows）/ bash（其它平台）。
-// 带回车直接执行：AI 命令写进共享 PTY 前不清输入行，只打字不回车的话，留在输入行的跳转会和下一条 AI 命令拼成一行，
+// 带回车直接执行：在同一终端续用时，留在输入行的跳转会和下一条 AI 命令拼成一行，
 // 结束标记出不来，AI 那边要等到超时（Linux 实测 `cd '…'echo …` → too many arguments）。
 // PowerShell 把 ‘ ’ ‚ ‛（U+2018–U+201B）也当单引号，只转义 ASCII ' 的话，带弯引号的目录名会提前结束字符串。
 // 换行会直接提交半条命令，这种路径不往终端里写
@@ -216,9 +205,6 @@ function buildChangeDirectoryCommand(dir, platform = process.platform) {
 }
 
 function createView(event, options = {}) {
-    if (views.size >= MAX_VIEWS) {
-        throw new Error(`终端视图数量已达上限（${MAX_VIEWS}），请先关闭不用的终端。`);
-    }
     const opts = options && typeof options === 'object' ? options : {};
     const executor = loadExecutor();
     // 视图接哪个终端；Agent 终端只能接已有的（由 Agent 的命令开出来）
@@ -227,14 +213,31 @@ function createView(event, options = {}) {
     // 会话已经在跑（终端窗口或另一个视图正用着）就不改：只有拿着焦点的视图才定尺寸
     const current = executor.getSessionState(terminalId);
     if (current.exists === false) throw new Error(`终端 ${terminalId} 不存在或已空闲回收。`);
-    if (!current.running && (opts.cols !== undefined || opts.rows !== undefined)) {
-        executor.resizeSession(
-            clampInt(opts.cols, MIN_COLS, MAX_COLS, current.cols),
-            clampInt(opts.rows, MIN_ROWS, MAX_ROWS, current.rows),
-            terminalId,
-        );
+    // 没有画面的只读查询取快照，不挂镜像、不改尺寸，也不重启已退出的进程。
+    if (opts.snapshotOnly === true) {
+        return {
+            cols: current.cols, rows: current.rows, windowsPty: windowsPtyInfo(),
+            replay: executor.getTerminalReplay(terminalId),
+        };
     }
-    const state = executor.ensureMirrorSession(terminalId);
+    if (views.size >= MAX_VIEWS) {
+        throw new Error(`终端视图数量已达上限（${MAX_VIEWS}），请先关闭不用的终端。`);
+    }
+    if (!current.running && (opts.cols !== undefined || opts.rows !== undefined)) {
+        const nextCols = Number(opts.cols);
+        const nextRows = Number(opts.rows);
+        if ((opts.cols === undefined || (Number.isFinite(nextCols) && nextCols >= MIN_COLS))
+            && (opts.rows === undefined || (Number.isFinite(nextRows) && nextRows >= MIN_ROWS))) {
+            executor.resizeSession(
+                clampInt(opts.cols, MIN_COLS, MAX_COLS, current.cols),
+                clampInt(opts.rows, MIN_ROWS, MAX_ROWS, current.rows),
+                terminalId,
+            );
+        }
+    }
+    // POSIX 启动接口返回 PTY，挂载所需的尺寸和输入提示要从会话状态读取。
+    executor.ensureMirrorSession(terminalId);
+    const state = executor.getSessionState(terminalId);
 
     const sender = event.sender;
     const id = `term-${Date.now().toString(36)}-${(sequence += 1)}`;
@@ -268,7 +271,11 @@ function createView(event, options = {}) {
     let replayed = false;
     const detachMirror = executor.attachMirror({
         onData: (data) => {
-            if (attaching) replayed = true;
+            if (attaching) {
+                replayed = true;
+                emit('terminal:data', { id, data, replay: true });
+                return;
+            }
             if (!dataTimer) {
                 emit('terminal:data', { id, data });
                 dataTimer = setTimeout(endWindow, DATA_FLUSH_MS);
@@ -283,6 +290,8 @@ function createView(event, options = {}) {
         },
         // 清屏之前攒着的输出反正要被清掉；退出前先把剩下的发完，顺序不乱
         onClear: () => { dropData(); emit('terminal:clear', { id }); },
+        // 视图状态和正文分开，排队内容不送入 xterm。
+        onInputQueue: inputQueue => emit('terminal:data', { id, inputQueue }),
         // removed 表示终端被回收或池关闭，不会再起来，侧栏据此关掉标签
         onExit: (exitCode, info) => {
             flushData();
@@ -305,7 +314,8 @@ function createView(event, options = {}) {
 
     return {
         id, pid: state.pid, cols: state.cols, rows: state.rows, shared: true, windowsPty: windowsPtyInfo(),
-        terminalId, kind: state.kind || 'user', replayed,
+        terminalId, kind: state.kind || 'user', replayed, inputPending: Boolean(state.inputPending),
+        inputQueue: state.inputQueue || '',
     };
 }
 
@@ -374,12 +384,13 @@ function initialize({ workspaceService = null, executorLoader = null, commandRun
         }
     });
 
-    ipcMain.handle('terminal:write', (event, id, data) => {
+    // 协议应答仍送到所属终端，不进入手动输入队列。
+    ipcMain.handle('terminal:write', (event, id, data, protocol) => {
         if (!isAllowedSender(event)) return denied;
         if (!getOwnedView(event, id)) return missing;
         if (typeof data !== 'string' || data.length > MAX_WRITE_CHARS) return { success: false, error: '输入内容无效。' };
         try {
-            return loadExecutor().writeSessionInput(data, getOwnedView(event, id).terminalId)
+            return loadExecutor().writeSessionInput(data, getOwnedView(event, id).terminalId, protocol === true)
                 ? { success: true }
                 : { success: false, error: '终端会话已结束，请重新启动。' };
         } catch (error) {
@@ -391,8 +402,12 @@ function initialize({ workspaceService = null, executorLoader = null, commandRun
         if (!isAllowedSender(event)) return denied;
         if (!getOwnedView(event, id)) return missing;
         try {
-            loadExecutor().resizeSession(clampInt(cols, MIN_COLS, MAX_COLS, 80), clampInt(rows, MIN_ROWS, MAX_ROWS, 24),
-                getOwnedView(event, id).terminalId);
+            const nextCols = Number(cols);
+            const nextRows = Number(rows);
+            if (Number.isFinite(nextCols) && Number.isFinite(nextRows) && nextCols >= MIN_COLS && nextRows >= MIN_ROWS) {
+                loadExecutor().resizeSession(clampInt(nextCols, MIN_COLS, MAX_COLS, 80), clampInt(nextRows, MIN_ROWS, MAX_ROWS, 24),
+                    getOwnedView(event, id).terminalId);
+            }
             return { success: true };
         } catch (error) {
             return failure(error);
@@ -467,7 +482,7 @@ function initialize({ workspaceService = null, executorLoader = null, commandRun
         return { success: true };
     });
 
-    ipcMain.handle('terminal:cd', (event, id, workspaceId) => {
+    ipcMain.handle('terminal:cd', async (event, id, workspaceId) => {
         if (!isAllowedSender(event)) return denied;
         const view = getOwnedView(event, id);
         if (!view) return missing;
@@ -477,7 +492,11 @@ function initialize({ workspaceService = null, executorLoader = null, commandRun
             const state = executor.getSessionState(view.terminalId);
             if (!state.running) return { success: false, error: '终端会话已结束，请先重新启动。' };
             if (state.busy) return { success: false, error: '终端正在执行命令，请等它结束后再切换目录。' };
-            executor.writeSessionInput(buildChangeDirectoryCommand(dir), view.terminalId);
+            if (state.inputPending) return { success: false, error: '手动输入尚未结束，暂时无法切换目录。' };
+            // 快捷指令由主进程构造，页面的 terminal:write 不能声明自己是目录跳转。
+            const command = buildChangeDirectoryCommand(dir);
+            const sent = await executor.writeDirectoryCommand(command, view.terminalId);
+            if (!sent) return { success: false, error: '终端会话已结束，请重新启动。' };
             return { success: true, data: { cwd: dir } };
         } catch (error) {
             return failure(error);
@@ -498,7 +517,7 @@ function initialize({ workspaceService = null, executorLoader = null, commandRun
         }
     });
 
-    // 终端池里有哪些终端（编号、种类、状态），不含输出和命令
+    // 只附用途、话题定位和使用顺序，不含输出和完整命令。
     ipcMain.handle('terminal:list', (event) => {
         if (!isAllowedSender(event)) return denied;
         try {

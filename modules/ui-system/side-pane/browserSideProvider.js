@@ -162,7 +162,8 @@ export function createBrowserSideProvider({
     document: doc = document,
     api = (typeof window !== 'undefined' ? window.electronAPI : null),
     sidePaneController = null,
-    notify = null
+    notify = null,
+    createShareDelivery = null
 } = {}) {
     const kind = 'browser';
     let sequence = 0;
@@ -198,7 +199,7 @@ export function createBrowserSideProvider({
         fn?.(message, type);
     };
 
-    async function openBrowserTab({ url = null, forceNew = false } = {}) {
+    async function openBrowserTab({ url = null, forceNew = false, compact = false } = {}) {
         if (!sidePaneController) return null;
         // Reuse a tab that has not been used yet instead of piling up empty ones
         if (!url && !forceNew) {
@@ -220,7 +221,7 @@ export function createBrowserSideProvider({
             icon: 'public',
             closable: true,
             scopeMode: 'global',
-            payload: url ? { url } : {}
+            payload: url ? (compact ? { url, compact: true } : { url }) : {}
         });
     }
 
@@ -333,9 +334,11 @@ export function createBrowserSideProvider({
                         return;
                     }
                     resolveRegistration(res.data);
+                    return true;
                 }).catch(error => rejectRegistration(error));
             };
             let loading = false;
+            let sharing = false;
             // 静音的视频、摄像头预览也算在播：isCurrentlyAudible 只认出声的
             let mediaPlaying = false;
             let lastFailure = null;
@@ -389,6 +392,7 @@ export function createBrowserSideProvider({
             };
             const openExternalItem = menuItem('open_in_new', '在默认浏览器中打开', 'open-external');
             const devtoolsItem = menuItem('bug_report', '打开调试工具', 'devtools');
+            const shareItem = menuItem('share', '分享内容', 'share-content');
             const clearDataItem = menuItem('delete', '清除浏览缓存', 'clear-data');
             const confirmBox = el('div', 'side-browser-clear-confirm', { role: 'group', 'aria-label': '确认清除浏览缓存' });
             confirmBox.hidden = true;
@@ -413,14 +417,44 @@ export function createBrowserSideProvider({
                 openExternalItem.hidden = visible;
                 devtoolsItem.hidden = visible;
                 clearDataItem.hidden = visible;
+                widthItem.hidden = visible;
                 confirmBox.hidden = !visible;
             };
-            menu.append(openExternalItem, devtoolsItem, clearDataItem, confirmBox);
+            const widthItem = menuItem('smartphone', '', 'toggle-width');
+            let compact = tab?.payload?.compact === true;
+            const syncWidth = () => {
+                container.classList.toggle('is-news-compact', compact);
+                widthItem.lastElementChild.textContent = compact ? '恢复全宽' : '手机宽度阅读';
+            };
+            syncWidth();
+            menu.append(openExternalItem, shareItem, devtoolsItem, widthItem, clearDataItem, confirmBox);
             // 前进后退和刷新收进一个胶囊，地址栏、更多各自一颗：三块等高的圆角件
             const nav = el('div', 'side-browser-nav');
             nav.append(backBtn, forwardBtn, el('span', 'side-browser-nav-divider', { 'aria-hidden': 'true' }), reloadBtn, el('span', 'side-browser-nav-divider', { 'aria-hidden': 'true' }), engineBtn);
             moreBtn.classList.add('side-browser-more');
-            toolbar.append(nav, address, moreBtn);
+            const shield = iconButton('shield', 'Loom Shield');
+            shield.classList.add('side-browser-shield');
+            const field = el('div', 'side-browser-field');
+            field.append(address, shield);
+            toolbar.append(nav, field, moreBtn);
+            const paintShield = state => {
+                if (!state) return;
+                shield.dataset.count = state.count ? (state.count>99?'99+':String(state.count)) : '';
+                shield.dataset.state = state.error || state.partial ? 'warn' : state.enabled ? 'on' : 'off';
+                shield.title = `Loom Shield · ${state.error || (state.enabled?'防护中':'未开启')} · 拦截 ${state.count}`;
+                shield.setAttribute('aria-label',shield.title);
+            };
+            const syncShield = async action => {
+                const guest = webview;
+                if (!guest || !api?.browserShield) return;
+                try {
+                    const state = await api.browserShield(guest.getWebContentsId(),action);
+                    if (guest===webview && !disposed()) paintShield(state);
+                } catch { shield.title='Loom Shield 暂不可用'; }
+            };
+            own.listen(shield,'click',()=>void syncShield('open'));
+            const stopShield = api?.onBrowserShield?.(s=>{ if (registeredGuestId===s.id) paintShield(s); });
+            if (stopShield) own.own(stopShield,'shield','subscription');
 
             const body = el('div', 'side-browser-body');
             const empty = el('div', 'side-browser-empty');
@@ -495,6 +529,8 @@ export function createBrowserSideProvider({
                 const hasUrl = /^https?:/i.test(currentUrl);
                 openExternalItem.disabled = !hasUrl;
                 devtoolsItem.disabled = !canUseGuest();
+                shareItem.disabled = !hasUrl || !canUseGuest() || Boolean(lastFailure) || sharing ||
+                    !registration || !api?.browserShareContent || !createShareDelivery;
                 empty.hidden = hasPage();
                 if (webview) webview.hidden = Boolean(lastFailure);
             };
@@ -503,7 +539,7 @@ export function createBrowserSideProvider({
                 const changed = Boolean(url) && url !== currentUrl;
                 currentUrl = url || '';
                 // 关掉后从「最近关闭」重新打开时回到最后看的页面
-                if (changed && /^https?:/i.test(currentUrl)) sidePaneController?.updateTab?.(tab.id, { payload: { url: currentUrl } });
+                if (changed && /^https?:/i.test(currentUrl)) sidePaneController?.updateTab?.(tab.id, { payload: compact ? { url: currentUrl, compact } : { url: currentUrl } });
                 if (doc.activeElement !== address) address.value = currentUrl === 'about:blank' ? '' : currentUrl;
                 address.title = currentUrl;
             };
@@ -542,6 +578,7 @@ export function createBrowserSideProvider({
                 });
                 on('dom-ready', () => {
                     domReady = true;
+                    void syncShield('get');
                     registerGuest();
                     flushPendingNavigation();
                 });
@@ -767,9 +804,34 @@ export function createBrowserSideProvider({
                     return;
                 }
                 closeMenu({ restoreFocus: menu.contains(doc.activeElement) });
-                if (action === 'open-external') {
+                if (action === 'toggle-width') {
+                    compact = !compact;
+                    syncWidth();
+                    if (/^https?:/i.test(currentUrl)) sidePaneController?.updateTab?.(tab.id, { payload: { url: currentUrl, compact } });
+                } else if (action === 'open-external') {
                     const res = await api?.browserOpenExternal?.(currentUrl);
                     if (res && !res.success) toast(res.error || '无法在默认浏览器中打开', 'warning');
+                } else if (action === 'share-content') {
+                    const deliver = createShareDelivery();
+                    if (!deliver) { toast('请先选择聊天话题，再分享页面。', 'warning'); return; }
+                    const url = currentUrl;
+                    const guest = webview;
+                    sharing = true;
+                    syncControls();
+                    try {
+                        const ready = await registration;
+                        if (disposed() || guest !== webview || url !== currentUrl) return;
+                        if (!ready) throw new Error('浏览器标签未能注册到 Loom。');
+                        const res = await api.browserShareContent(tab.id, registeredGuestId);
+                        if (disposed() || guest !== webview || url !== currentUrl) return;
+                        if (!res?.success) throw new Error(res?.error || '读取页面内容失败。');
+                        if (!deliver(res.data)) toast('聊天话题已切换，请重新分享。', 'warning');
+                    } catch (error) {
+                        if (!disposed()) toast(error?.message || '分享失败。', 'warning');
+                    } finally {
+                        sharing = false;
+                        if (!disposed()) syncControls();
+                    }
                 } else if (action === 'devtools') {
                     if (canUseGuest()) webview.openDevTools();
                 } else if (action === 'confirm-clear-data') {

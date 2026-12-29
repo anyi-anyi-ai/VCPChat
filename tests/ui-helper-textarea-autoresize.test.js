@@ -7,6 +7,8 @@ const { JSDOM } = require('jsdom');
 
 const uiHelpersSource = fs.readFileSync('modules/ui-helpers.js', 'utf8');
 const chatManagerRawSource = fs.readFileSync('modules/chatManager.js', 'utf8');
+// chatManager 用它造发出的用户消息：没有别的依赖，去掉 export 后原样放进同一个作用域
+const outgoingUserMessageSource = fs.readFileSync('modules/chat/outgoingUserMessage.js', 'utf8').replace(/^export\s+/gm, '');
 
 function stripChatManagerImports(source) {
     return source
@@ -150,19 +152,19 @@ function createComposerFixture() {
     let onCanvasClosedCallback = null;
     const strippedChatManager = stripChatManagerImports(chatManagerRawSource);
     window.createSingleChatRequestOrchestrator = () => ({});
-    window.createContextCompactionService = () => ({ dispose() {} });
+    window.createContextCompactionService = () => ({ isBusy: () => false, dispose() {} });
     window.eval(`
         const publishConversationSelection = () => {};
+        const unconfirmedSubmits = () => ({ take: () => null, note() {} });
         const buildDefaultMessageContent = async () => [];
         const updateFirstTextPart = parts => parts;
         const shouldCompactContext = () => false;
         const contextExceedsCompactableBudget = () => false;
         const preflightContextSend = () => ({ ok: true });
         const assertContextWithinLimit = () => {};
-        const providerUsageAnchor = () => null;
         const effectiveContextHistory = list => list;
         const isContextCheckpoint = () => false;
-        const summarizeCompactionInput = () => ({});
+        ${outgoingUserMessageSource}
         ${strippedChatManager}
         window.__testChatManager = chatManager;
     `);
@@ -210,6 +212,14 @@ function createComposerFixture() {
         }
     };
 
+    const stepAnimationFrames = (count = 1) => {
+        for (let i = 0; i < count && animationFrames.size > 0; i += 1) {
+            const pending = [...animationFrames.entries()];
+            animationFrames.clear();
+            pending.forEach(([, cb]) => cb(window.performance.now()));
+        }
+    };
+
     const triggerAllResizeObservers = () => {
         resizeObservers.forEach(observer => observer.trigger());
     };
@@ -218,6 +228,7 @@ function createComposerFixture() {
         dom,
         window,
         document,
+        stepAnimationFrames,
         container,
         messageInput,
         uiHelper: window.uiHelperFunctions,
@@ -428,4 +439,92 @@ test('disconnected dynamic textarea disconnects its ResizeObserver cleanly', () 
     editBox.remove();
     editObserver.trigger();
     assert.equal(editObserver.disconnected, true);
+});
+
+test('Leonida theme VCPLeonidaMotion input mirror stays synchronized with {{VCPChatCanvas}} auto-fill after admission send', async () => {
+    const fx = createComposerFixture();
+    const { window, document, messageInput } = fx;
+
+    window.VCPFrontendPlugins = (() => {
+        const map = new Map();
+        return {
+            register(id, api) { map.set(id, api); },
+            unregister(id) { map.delete(id); },
+            get(id) { return map.get(id); },
+        };
+    })();
+    window.HTMLCanvasElement.prototype.getContext = () => null;
+    document.documentElement.style.setProperty('--vcp-theme-id', '"leonida"');
+    window.eval(fs.readFileSync('VCPDistributedServer/Plugin/VCPLeonidaMotion/plugin.js', 'utf8'));
+    const plugin = window.VCPFrontendPlugins.get('vcp-leonida-motion');
+    plugin.refreshActivation();
+    assert.equal(plugin.isActive(), true);
+
+    const submitted = [];
+    let selected = { id: 'agent-leo', type: 'agent', name: 'Leo', config: { id: 'agent-leo' } };
+    let topicId = 'topic-leo';
+    let history = [];
+    let attached = [];
+    window.__testChatManager.init({
+        chatRepository: {},
+        electronAPI: {
+            onCanvasContentUpdate: cb => { fx.reboundCanvasUpdate = cb; return () => {}; },
+            onCanvasWindowClosed: cb => { fx.reboundCanvasClosed = cb; return () => {}; },
+            chatCoreCommand: async (name, req) => { assert.equal(name, 'submit'); submitted.push(req); return { success: true }; },
+        },
+        uiHelper: fx.uiHelper,
+        modules: {
+            messageRenderer: { clearChat() {}, renderMessage: async () => null },
+            itemListManager: { refreshUnreadCounts() {} },
+            topicListManager: { markTopicReadInMemory() {} },
+            groupRenderer: {},
+        },
+        refs: {
+            currentSelectedItemRef: { get: () => selected, set: v => { selected = v; } },
+            currentTopicIdRef: { get: () => topicId, set: v => { topicId = v; } },
+            currentChatHistoryRef: { get: () => history, set: v => { history = v; } },
+            attachedFilesRef: { get: () => attached, set: v => { attached = v; } },
+            globalSettingsRef: { get: () => ({ vcpServerUrl: 'http://127.0.0.1:6005/v1/chat/completions', userName: '枫' }) },
+        },
+        elements: {
+            chatMessagesDiv: document.getElementById('chatMessages'),
+            messageInput,
+            sendMessageBtn: null,
+            attachFileBtn: null,
+        },
+        mainRendererFunctions: { updateAttachmentPreview() {}, updateSendButtonState() {} },
+    });
+
+    fx.reboundCanvasUpdate({ path: 'leonida.md', autoFillPlaceholder: true });
+    await Promise.resolve();
+    fx.stepAnimationFrames(2);
+    const mirror = document.querySelector('.leo-input-mirror');
+    assert.ok(mirror, '雷奥奈达透明叠合镜像层应已挂载');
+    assert.equal(messageInput.value, '{{VCPChatCanvas}}');
+    assert.equal(mirror.textContent.replace(/\u200B/g, ''), '{{VCPChatCanvas}}');
+
+    // 1) 发送带占位符的消息后：原生 textarea 与雷奥奈达镜像层同步恢复 {{VCPChatCanvas}}
+    messageInput.value = '测试雷奥奈达发送补位 {{VCPChatCanvas}}';
+    messageInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await window.__testChatManager.handleSendMessage();
+    await Promise.resolve();
+    fx.stepAnimationFrames(2);
+
+    assert.equal(submitted.length, 1);
+    assert.equal(messageInput.value, '{{VCPChatCanvas}}');
+    assert.equal(mirror.textContent.replace(/\u200B/g, ''), '{{VCPChatCanvas}}');
+
+    // 2) 手动删掉占位符只发纯文本后：原生 textarea 与雷奥奈达镜像层同样同步补位 {{VCPChatCanvas}}
+    messageInput.value = '手动删除占位符后的纯文本';
+    messageInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await window.__testChatManager.handleSendMessage();
+    await Promise.resolve();
+    fx.stepAnimationFrames(2);
+
+    assert.equal(submitted.length, 2);
+    assert.equal(messageInput.value, '{{VCPChatCanvas}}');
+    assert.equal(mirror.textContent.replace(/\u200B/g, ''), '{{VCPChatCanvas}}');
+
+    plugin.destroy();
+    window.close();
 });

@@ -69,11 +69,14 @@ export function createMainChatDraftOwner({
     attachmentOwner,
     selectedItemRef,
     topicIdRef,
+    getDefaultEmptyText = null,
     autoResize = null,
     notifySendStateChanged = null,
     syncInputOptimization = null,
     chatAPI = null,
     syncDebounceMs = 150,
+    // 用户把某个话题的草稿清空了（发出后清空也算）：告知 { itemType, itemId, topicId }
+    onDraftCleared = null,
     windowRef = typeof window !== 'undefined' ? window : null,
 } = {}) {
     const drafts = new Map();
@@ -86,6 +89,9 @@ export function createMainChatDraftOwner({
     let disposed = false;
     let hydrated = false;
     let projecting = false;
+    let markReady;
+    const ready = new Promise(resolve => { markReady = resolve; });
+    if (readyToSync) markReady();
 
     const serializeDrafts = () => {
         const payload = {};
@@ -141,8 +147,19 @@ export function createMainChatDraftOwner({
             if (next.length || attachments.length) attachments = next;
             attachmentSource = source;
         }
-        if (!text.trim() && attachments.length === 0) {
-            deleteDraft(key);
+        const resolveDefaultEmptyText = () => {
+            const raw = typeof getDefaultEmptyText === 'function' ? getDefaultEmptyText() : '';
+            return typeof raw === 'string' ? raw : '';
+        };
+        const defaultEmptyText = resolveDefaultEmptyText();
+        const isDefaultPlaceholderOnly = Boolean(defaultEmptyText && text.trim() === defaultEmptyText.trim());
+        if ((!text.trim() || isDefaultPlaceholderOnly) && attachments.length === 0) {
+            if (deleteDraft(key) && typeof onDraftCleared === 'function') {
+                // 键是 类型:对象:话题；类型与话题标识里没有冒号
+                const [itemType, topicId] = [key.slice(0, key.indexOf(':')), key.slice(key.lastIndexOf(':') + 1)];
+                try { onDraftCleared({ itemType, itemId: key.slice(itemType.length + 1, key.lastIndexOf(':')), topicId }); }
+                catch (error) { console.warn('[MainChatDraftOwner] draft-cleared listener failed:', error); }
+            }
             return;
         }
         const textChanged = previous?.text !== text;
@@ -160,7 +177,12 @@ export function createMainChatDraftOwner({
     const projectEntryToDom = (entry) => {
         projecting = true;
         try {
-            const nextText = typeof entry?.text === 'string' ? entry.text : '';
+            const fallbackText = typeof getDefaultEmptyText === 'function'
+                ? (getDefaultEmptyText() || '')
+                : '';
+            const nextText = typeof entry?.text === 'string'
+                ? entry.text
+                : (typeof fallbackText === 'string' ? fallbackText : '');
             const nextAttachments = Array.isArray(entry?.attachments)
                 ? entry.attachments.map(serializeAttachment).filter(Boolean)
                 : [];
@@ -216,6 +238,19 @@ export function createMainChatDraftOwner({
         syncChanges();
     };
 
+    // 改写不在前台的话题草稿（发送失败时放回原话题）；该话题正显示在输入框时返回 false，由调用方改输入框。
+    const updateInactiveDraft = ({ itemType, itemId, topicId } = {}, update) => {
+        const key = toDraftScopeKey({ id: itemId, type: itemType }, topicId);
+        if (disposed || !key || key === activeKey) return false;
+        const previous = drafts.get(key);
+        const next = update({ text: previous?.text || '', attachments: previous?.attachments || [] });
+        const entry = { text: next.text, attachments: next.attachments.map(serializeAttachment).filter(Boolean) };
+        drafts.set(key, entry);
+        pending.set(key, entry);
+        syncChanges();
+        return true;
+    };
+
     const deleteTopics = ({ itemId, itemType, topicIds = [] } = {}) => {
         if (disposed || !itemId || !itemType || !Array.isArray(topicIds) || topicIds.length === 0) {
             return false;
@@ -264,6 +299,31 @@ export function createMainChatDraftOwner({
         syncChanges();
     };
 
+    // 把还没送出的改动交给主进程并等它写到磁盘：聊天核心退回的提问放回输入框后，要等这一步才签收。
+    // 写入失败时抛出，改动留着下次再送。
+    const saveChanges = async () => {
+        if (disposed) return;
+        flushChanges();
+        if (typeof chatAPI?.saveComposerDrafts !== 'function') return;
+        await ready; // 启动时取回旧草稿之前不送改动
+        if (disposed) return;
+        if (syncTimer !== null) {
+            clearTimeout(syncTimer);
+            syncTimer = null;
+        }
+        const batch = [...pending.keys()];
+        const patch = Object.fromEntries(pending);
+        pending.clear();
+        try {
+            // 没有新改动也要问一次：先前只送到内存的那些同样要落盘。
+            const result = await chatAPI.saveComposerDrafts(patch);
+            if (!result?.success) throw new Error(result?.error || '草稿写入失败');
+        } catch (error) {
+            for (const key of batch) if (!pending.has(key)) pending.set(key, drafts.get(key) || null);
+            throw error;
+        }
+    };
+
     const flushSnapshot = () => {
         if (disposed) return {};
         flushChanges();
@@ -301,7 +361,11 @@ export function createMainChatDraftOwner({
             }
             const currentKey = toDraftScopeKey(selectedItemRef?.get?.(), topicIdRef?.get?.());
             if (currentKey && drafts.has(currentKey)) {
-                const domEmpty = !(inputElement?.value || '').trim()
+                const fallbackText = typeof getDefaultEmptyText === 'function'
+                    ? (getDefaultEmptyText() || '')
+                    : '';
+                const domTrimmed = (inputElement?.value || '').trim();
+                const domEmpty = (!domTrimmed || (typeof fallbackText === 'string' && fallbackText && domTrimmed === fallbackText.trim()))
                     && (attachmentOwner?.get?.() || []).length === 0;
                 if (domEmpty) {
                     activeKey = currentKey;
@@ -314,6 +378,7 @@ export function createMainChatDraftOwner({
             return {};
         } finally {
             readyToSync = true;
+            markReady();
             deletedItemPrefixes.clear();
             if (!disposed) syncChanges();
         }
@@ -328,9 +393,11 @@ export function createMainChatDraftOwner({
         syncScope,
         onInput,
         onAttachmentsChanged,
+        updateInactiveDraft,
         deleteTopics,
         deleteItem,
         flushChanges,
+        saveChanges,
         flushSnapshot,
         getDraft: (item, topicId) => {
             const key = toDraftScopeKey(item, topicId);

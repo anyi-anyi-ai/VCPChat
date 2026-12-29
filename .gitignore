@@ -21,6 +21,11 @@ node_modules/
 
 .env
 !audio_engine/.env
+# 分布式服务器与各插件本地环境配置（仓库仅追踪 *.example 模板，运行时首启自动物化）
+VCPDistributedServer/config.env
+VCPDistributedServer/Plugin/*/config.env
+VCPDistributedServer/Plugin/*/.env
+!VCPDistributedServer/**/*.example
 
 /public/assets
 
@@ -32,6 +37,7 @@ node_modules/
 !rust_chat_data_service/Cargo.lock
 !apps/bootstrap-installer/src-tauri/Cargo.lock
 !rust_voice_input_engine/Cargo.lock
+!rust_visibility/Cargo.lock
 # ProjectForge 索引器精确锁定 tree-sitter 与 grammar 版本（ABI 兼容），必须提交
 !rust_projectforge_indexer/Cargo.lock
 rust_audio_engine/.cargo/
@@ -66,7 +72,8 @@ vendor/live2d-cubism-core/*
 # 忽略 WebIndexTTS2 生成输出目录
 /WebIndexTTS2/tmp-output/
 
-# rust_audio_engine 运行时缓存（响度分析等）
+# rust_audio_engine 运行时配置与缓存（AppData、响度分析等）
+audio_engine/AppData/
 loudness_cache.db
 loudness_cache.db-journal
 loudness_cache.db-wal
@@ -105,7 +112,14 @@ VCPChat-Setup.exe
 .coverage
 coverage.xml
 
-# ProjectForge MCP bridge local configs & plugin runtime logs
+# ProjectForge MCP bridge local configs & plugin runtime logs / learned caches
 VCPDistributedServer/Plugin/ProjectForge/mcpbridge/config.*.json
 !VCPDistributedServer/Plugin/ProjectForge/mcpbridge/config.example.json
 VCPDistributedServer/Plugin/VirusTotalAnalyzer/VTAnalyzer.log
+VCPDistributedServer/Plugin/VCPMobileSync/logs/
+VCPDistributedServer/Plugin/ScreenPilot/capture_strategy.json
+VCPDistributedServer/Plugin/ScreenPilot/screenshots/
+VCPDistributedServer/Plugin/BladeGame/game_state.json
+
+!rust_loom_shield/Cargo.lock
+rust_loom_shield/shield.node

@@ -15,7 +15,6 @@ import {
     mountComposerContextPressure,
     resolvePressureLevel,
 } from '../modules/renderer/composerContextPressure.js';
-import { preflightContextSend } from '../modules/chat/contextCompactionService.js';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const tick = (ms = 25) => new Promise(resolve => setTimeout(resolve, ms));
@@ -134,12 +133,8 @@ test('消息窗口采用发送预检的截窗规则：不使用旧锚点，草�
         const snapshot = computeContextPressureSnapshot({
             selectedItem, topicId, history, draft: { text: pendingMessage.content },
         });
-        const preflight = await preflightContextSend({
-            electronAPI: {}, agentConfig, context: { agentId: selectedItem.id, topicId }, history, pendingMessage,
-        });
         assert.equal(snapshot.source, 'estimate');
-        assert.equal(snapshot.totalTokens, preflight.tokens);
-        assert.equal(preflight.shouldCompact, false);
+        assert.ok(snapshot.totalTokens < agentConfig.contextTokenLimit * 0.85, '窗口外的大消息与旧锚点不计入');
         assert.equal(snapshot.effectiveMessageCount, index === 2 ? 0 : 1);
     }
     const withoutDraft = computeContextPressureSnapshot({ selectedItem, topicId, history: fixtures[0] });
@@ -371,17 +366,17 @@ test('源码接线守卫：main.html / chat-input.css / renderer.js / 主聊天�
     const renderer = fs.readFileSync(path.join(REPO_ROOT, 'renderer.js'), 'utf8');
     const authority = fs.readFileSync(path.join(REPO_ROOT, 'modules/chat/mainChatStateAuthority.js'), 'utf8');
     const composition = fs.readFileSync(path.join(REPO_ROOT, 'modules/renderer/mainChatComposition.js'), 'utf8');
-    const surface = fs.readFileSync(path.join(REPO_ROOT, 'modules/renderer/mainChatSurfaceAdapter.js'), 'utf8');
+    const effects = fs.readFileSync(path.join(REPO_ROOT, 'modules/renderer/chatCoreFinishEffects.js'), 'utf8');
 
     assert.match(mainHtml, /id="contextPressureBtn"/);
     assert.match(css, /\.chat-context-pressure-button/);
     assert.match(css, /\.vcp-context-pressure-popover/);
     assert.match(renderer, /mountComposerContextPressure/);
-    assert.match(renderer, /onLiveStreamPressure/);
+    assert.match(renderer, /getPressure: \(\) => composerContextPressureController/);
     assert.match(renderer, /getContextCompactionBlockReason/);
     assert.match(authority, /onSelectionChange/);
-    assert.match(composition, /onLiveStreamPressure/);
-    assert.match(surface, /onLiveStreamPressure/);
+    assert.doesNotMatch(composition, /onLiveStreamPressure/, '流式读数改由聊天核心的回复事件驱动');
+    assert.match(effects, /setLiveStream\(\{ messageId, context, text: reply\.text, active: true \}\)/);
 });
 
 test('工具轮逐次覆盖，存档先回落、复用不重复提示，后续实报接管', t => {
@@ -436,4 +431,110 @@ test('工具轮逐次覆盖，存档先回落、复用不重复提示，后续�
     topic = 't';
     history.pop();
     assert.equal(meter.refresh().report, null);
+});
+
+test('分帧 usage 合并、同步分片水位防双计、草稿隐藏过滤与浮卡实报底噪展示（含 Invalid-Case）', t => {
+    const hiddenTool = `[[VCP调用结果信息汇总: [HIDDEN]\n- 工具名称: X\n- 返回内容: ${'秘'.repeat(300)}\nVCP调用结果结束]]`;
+    assert.equal(estimateDraftTokens({
+        text: `你好\n${hiddenTool}`,
+        attachments: [
+            { name: 'hide.png', type: 'image/png', hiddenInContext: true },
+            { name: 'keep.txt', _fileManagerData: { extractedText: 'abc' } },
+        ],
+    }), estimateDraftTokens({ text: '你好\n', attachments: [{ name: 'keep.txt', _fileManagerData: { extractedText: 'abc' } }] }));
+
+    const dom = new JSDOM('<div><button></button></div>', { url: 'https://example.test/' });
+    const { document } = dom.window;
+    const context = { agentId: 'a', topicId: 't-split' };
+    const history = [{ id: 'u1', role: 'user', content: 'hi' }, { id: 'm1', role: 'assistant', content: '答'.repeat(150) }];
+    const meter = mountComposerContextPressure({
+        button: document.querySelector('button'), composerCard: document.querySelector('div'),
+        getSelectedItem: () => ({ type: 'agent', id: 'a', config: { contextTokenLimit: 10000 } }),
+        getHistory: () => history, getTopicId: () => 't-split', getSettings: () => ({ enableContextCompaction: true }),
+    });
+    t.after(() => { meter.dispose(); dom.window.close(); });
+    meter.openPopover();
+    const send = (messageId, chunk) => meter.acceptPressureEvent({ type: 'data', messageId, context, chunk });
+    const cells = () => [...document.querySelectorAll('.vcp-pressure-metric-value')].map(el => el.textContent);
+
+    // 首帧只报 input（无 system 审计项）→ 固定底噪诚实显示未单独计量，有效历史仍给出含底噪 Token 读数
+    send('m1', { usage: { input_tokens: 4000 } });
+    assert.equal(cells()[1], '未单独计量');
+    assert.match(cells()[2], /^4K \(含底噪 · 2条\)$/);
+
+    // 紧接同批正文分片与尾帧 output-only usage 早于节流 setLiveStream 到达：不得双计流式正文
+    const bodyText = '答'.repeat(150); // 100 est tokens
+    send('m1', { choices: [{ index: 0, delta: { content: bodyText } }] });
+    send('m1', { usage: { input_tokens: 4000 }, vcp_input_audit: { items: [
+        { kind: 'system', tokensEstimate: 1500 }, { kind: 'message', tokensEstimate: 2500 },
+    ] } });
+    send('m1', { usage: { output_tokens: 120 } });
+    meter.setLiveStream({ messageId: 'm1', context, text: bodyText });
+    assert.equal(meter.getSnapshot().totalTokens, 4120);
+    assert.equal(meter.getSnapshot().fixedTokens, 1500);
+    assert.equal(cells()[1], '1.5K tokens');
+    assert.equal(cells()[2], '2.6K (2条)');
+
+    // Invalid-Case: estimated 尾帧或异消息 ID 的 output-only 帧绝不能篡改当前实报读数
+    send('m1', { usage: { output_tokens: 999, estimated: true } });
+    send('m-other', { usage: { output_tokens: 888 } });
+    assert.equal(meter.getSnapshot().totalTokens, 4120);
+});
+
+test('聊天核心的回复途中：每次请求的用量一到就更新读数与“最近输入”，存档生效提示一次，合并成一帧时不把后续正文算进偏移', async t => {
+    const { createChatCoreFinishEffects } = await import('../modules/renderer/chatCoreFinishEffects.js');
+    const dom = new JSDOM('<div><button></button></div>', { url: 'https://example.test/' });
+    const { document } = dom.window;
+    const notices = [];
+    const context = { agentId: 'a', topicId: 't' };
+    const meter = mountComposerContextPressure({
+        button: document.querySelector('button'), composerCard: document.querySelector('div'),
+        getSelectedItem: () => ({ type: 'agent', id: 'a', config: { contextTokenLimit: 10000 } }),
+        getHistory: () => [], getTopicId: () => 't',
+        getSettings: () => ({ enableContextCompaction: true }), notify: text => notices.push(text),
+        streamThrottleMs: 0,
+    });
+    const errors = [];
+    const effects = createChatCoreFinishEffects({
+        api: {}, chatManager: {}, repository: {}, getSelectedItem: () => ({ type: 'agent', id: 'a' }), getTopicId: () => 't',
+        getFlowlock: () => null, getTopicList: () => null, getPressure: () => meter,
+        target: new EventTarget(), reportError: (...args) => errors.push(args),
+    });
+    t.after(() => { effects.dispose(); meter.dispose(); dom.window.close(); });
+    meter.openPopover();
+    const live = event => effects.onLive({ messageId: 'r', context, ...event });
+    const checkpoint = { tokensBefore: 8200, tokensAfter: 3200, triggerTokens: 8000,
+        tokenParts: { system: 2000, archive: 600, retained: 450, tail: 150 } };
+
+    live({ type: 'start' });
+    // 正文之前的存档通知：读数回落到存档后的估算，提示一次。
+    live({ type: 'checkpoint', checkpoint });
+    assert.equal(meter.getSnapshot().totalTokens, 3200);
+    assert.deepEqual(notices, ['上下文存档已生效']);
+    assert.match(document.body.textContent, /存档生效后/);
+
+    // 第一次请求的用量在工具执行前到：读数改为实报，明细显示出来。
+    const first = '第一轮的话';
+    live({ type: 'data', chunk: first });
+    live({ type: 'usage', usage: { inputTokens: 3400, outputTokens: 20, at: first.length },
+        inputAudit: { items: [{ kind: 'system', count: 1, tokensEstimate: 1700 }, { kind: 'tool', name: 'Search', round: 1, tokensEstimate: 850 }] } });
+    assert.equal(meter.getSnapshot().totalTokens, 3420);
+    assert.equal(meter.getSnapshot().source, 'provider_usage');
+    assert.match(document.body.textContent, /最近输入/);
+    assert.match(document.querySelector('.vcp-pressure-sources summary').parentElement.textContent, /Search.*第1轮/);
+
+    // 第二次请求的用量与它之后的正文合在一帧里到达：之后的正文仍算增量，之前的不重复算。
+    const later = '第二轮的话'.repeat(40);
+    live({ type: 'data', chunk: later });
+    live({ type: 'usage', usage: { inputTokens: 5000, outputTokens: 30, at: first.length }, inputAudit: null });
+    const merged = meter.getSnapshot();
+    assert.ok(merged.totalTokens > 5030 + 100, `报告之后的正文算作增量：${merged.totalTokens}`);
+    assert.doesNotMatch(document.body.textContent, /Search/, '换了一次请求，上一次的明细不再显示');
+
+    // 同一份存档通知再来（重新订阅的首帧）：不再提示。
+    live({ type: 'checkpoint', checkpoint });
+    live({ type: 'usage', usage: { inputTokens: 5000, outputTokens: 30, at: first.length }, inputAudit: null });
+    assert.equal(notices.length, 1);
+    assert.equal(meter.getSnapshot().totalTokens, merged.totalTokens);
+    assert.deepEqual(errors, []);
 });

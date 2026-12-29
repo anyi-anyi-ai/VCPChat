@@ -177,6 +177,51 @@
         return { kind: 'file', iconMarkup: filePreviewIconMarkup };
     };
 
+    const LIVE_REF_BADGE_SVGS = Object.freeze({
+        workspace: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.75 3.25h3l1 1.25h4.5v4.75a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z"/></svg>',
+        note: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 1.75h6a.75.75 0 0 1 .75.75v7.75L6 8.25l-3.75 2V2.5A.75.75 0 0 1 3 1.75z"/></svg>',
+        external: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.75 7.25l2.5-2.5"/><path d="M6.25 3.25l1-1a1.77 1.77 0 0 1 2.5 2.5l-1 1"/><path d="M5.75 8.75l-1 1a1.77 1.77 0 0 1-2.5-2.5l1-1"/></svg>',
+    });
+
+    /**
+     * Creates a top-left 14x14 Cutout-Ring micro-badge for Live-Reference attachments
+     * (`workspace`, `note`, `external`). Returns `null` for regular CAS snapshots.
+     */
+    uiHelperFunctions.createLiveReferenceBadgeElement = function(ownerDoc, att) {
+        if (!ownerDoc || !att || typeof att !== 'object') return null;
+        const fm = (att._fileManagerData && typeof att._fileManagerData === 'object') ? att._fileManagerData : {};
+        const isLive = att.isLiveReference === true || fm.isLiveReference === true;
+        if (!isLive) return null;
+
+        const wsRef = att.workspaceRef || fm.workspaceRef || null;
+        const rawSource = att.liveSource || fm.liveSource || '';
+        const kind = (rawSource === 'workspace' || wsRef)
+            ? 'workspace'
+            : (rawSource === 'external' ? 'external' : 'note');
+        const isPathOnly = Boolean(att.binarySkipped || fm.binarySkipped || att.oversizePathOnly || fm.oversizePathOnly);
+        const sourcePath = String(att.sourcePath || fm.sourcePath || '').trim();
+
+        const badge = ownerDoc.createElement('span');
+        badge.className = `vcp-att-live-badge vcp-att-live-badge--${kind}${isPathOnly ? ' is-path-only' : ''}`;
+        badge.dataset.liveRefKind = kind;
+        badge.innerHTML = LIVE_REF_BADGE_SVGS[kind] || LIVE_REF_BADGE_SVGS.external;
+
+        let label = '';
+        if (kind === 'workspace') {
+            const loc = (wsRef?.alias && wsRef?.relPath) ? ` (${wsRef.alias}: ${wsRef.relPath})` : '';
+            label = isPathOnly ? `工作区源文件仅路径引用${loc}` : `工作区实时引用${loc}`;
+        } else if (kind === 'external') {
+            const loc = sourcePath ? ` (${sourcePath})` : '';
+            label = isPathOnly ? `外部源文件仅路径引用${loc}` : `外部源文件实时引用${loc}`;
+        } else {
+            const loc = sourcePath ? ` (${sourcePath})` : '';
+            label = `笔记区实时文件${loc}`;
+        }
+        badge.title = label;
+        badge.setAttribute('aria-label', label);
+        return badge;
+    };
+
     function parseRegexParts(input) {
         if (!input || typeof input !== 'string') {
             return null;
@@ -1152,17 +1197,36 @@
             console.error('[UI Helper] updateAttachmentPreview: attachmentPreviewArea is null or undefined!');
             return;
         }
-    
+
+        if (attachmentPreviewArea._vcpAttachmentSortable) {
+            try { attachmentPreviewArea._vcpAttachmentSortable.destroy(); } catch { /* ignore */ }
+            delete attachmentPreviewArea._vcpAttachmentSortable;
+        }
+
+        const ownerDoc = attachmentPreviewArea.ownerDocument || document;
         attachmentPreviewArea.innerHTML = ''; // Clear previous previews
-        if (attachedFiles.length === 0) {
+        const pendingFiles = options?.pendingFiles || []; // 还在处理的附件，只显示名称
+        if (attachedFiles.length === 0 && pendingFiles.length === 0) {
             attachmentPreviewArea.style.display = 'none';
             return;
         }
         attachmentPreviewArea.style.display = 'flex'; // Show the area
     
         attachedFiles.forEach((af, index) => {
-            const prevDiv = document.createElement('div');
+            const prevDiv = ownerDoc.createElement('div');
             prevDiv.className = 'attachment-preview-item';
+            prevDiv.dataset.attachmentIndex = String(index);
+            const editUid = af?._clientEditUid || af?._fileManagerData?._clientEditUid || '';
+            if (editUid) prevDiv.dataset.clientEditUid = String(editUid);
+
+            const getLiveIndex = () => {
+                const parsed = Number.parseInt(prevDiv.dataset.attachmentIndex, 10);
+                return Number.isInteger(parsed) && parsed >= 0 ? parsed : index;
+            };
+            const getLiveAttachment = (liveIdx) => {
+                const list = typeof options?.getFiles === 'function' ? options.getFiles() : attachedFiles;
+                return (Array.isArray(list) && list[liveIdx]) ? list[liveIdx] : af;
+            };
     
             const fileType = af.file.type;
             const fileName = af.originalName || af.file.name || '';
@@ -1193,19 +1257,21 @@
                 if (event?.target?.closest?.('.file-preview-remove-btn')) return;
                 event?.preventDefault?.();
                 event?.stopPropagation?.();
+                const liveIdx = getLiveIndex();
+                const liveAf = getLiveAttachment(liveIdx);
                 if (typeof options?.onOpenAttachment === 'function') {
-                    options.onOpenAttachment(af, index);
+                    options.onOpenAttachment(liveAf, liveIdx);
                     return;
                 }
                 const editHelper = globalThis.VCPAttachmentEditHelper;
-                const ownerDoc = attachmentPreviewArea.ownerDocument || document;
                 const currentTheme = ownerDoc?.body?.classList?.contains('light-theme') ? 'light' : 'dark';
-                if (fileType.startsWith('image/')) {
+                const liveType = liveAf?.file?.type || fileType;
+                if (liveType.startsWith('image/')) {
                     if (editHelper?.openImageAttachment) {
                         editHelper.openImageAttachment({
-                            attachment: af,
+                            attachment: liveAf,
                             targetKind: 'composer',
-                            attachmentIndex: index,
+                            attachmentIndex: liveIdx,
                             theme: currentTheme,
                             uiHelper: uiHelperFunctions,
                         });
@@ -1213,9 +1279,9 @@
                     }
                 } else if (editHelper?.openFileAttachment) {
                     editHelper.openFileAttachment({
-                        attachment: af,
+                        attachment: liveAf,
                         targetKind: 'composer',
-                        attachmentIndex: index,
+                        attachmentIndex: liveIdx,
                         uiHelper: uiHelperFunctions,
                         doc: ownerDoc,
                     });
@@ -1229,26 +1295,32 @@
             });
     
             if (fileType.startsWith('image/')) {
-                const thumbnailImg = document.createElement('img');
+                const thumbnailImg = ownerDoc.createElement('img');
                 thumbnailImg.className = 'attachment-thumbnail-image';
+                thumbnailImg.draggable = false;
                 thumbnailImg.src = af.localPath; // Assumes localPath is a usable URL (e.g., file://)
                 thumbnailImg.alt = af.originalName || af.file.name;
                 thumbnailImg.onerror = () => { // Fallback to icon if image fails to load
                     thumbnailImg.remove(); // Remove broken image
-                    const iconSpanFallback = document.createElement('span');
+                    const iconSpanFallback = ownerDoc.createElement('span');
                     iconSpanFallback.className = 'file-preview-icon';
                     iconSpanFallback.innerHTML = filePreviewIconMarkup;
                     prevDiv.prepend(iconSpanFallback); // Add fallback icon at the beginning
                 };
                 prevDiv.appendChild(thumbnailImg);
             } else {
-                const iconSpan = document.createElement('span');
+                const iconSpan = ownerDoc.createElement('span');
                 iconSpan.className = 'file-preview-icon';
                 iconSpan.innerHTML = fileVisual.iconMarkup;
+                const liveBadge = uiHelperFunctions.createLiveReferenceBadgeElement(ownerDoc, af);
+                if (liveBadge) {
+                    prevDiv.dataset.liveRef = liveBadge.dataset.liveRefKind || 'live';
+                    iconSpan.appendChild(liveBadge);
+                }
                 prevDiv.appendChild(iconSpan);
             }
     
-            const nameSpan = document.createElement('span');
+            const nameSpan = ownerDoc.createElement('span');
             nameSpan.className = 'file-preview-name';
             let displayName = af.originalName || af.file.name;
             if (isScannedPdf) {
@@ -1260,7 +1332,7 @@
             nameSpan.textContent = displayName;
             prevDiv.appendChild(nameSpan);
     
-            const removeBtn = document.createElement('button');
+            const removeBtn = ownerDoc.createElement('button');
             removeBtn.type = 'button';
             removeBtn.className = 'file-preview-remove-btn';
             removeBtn.innerHTML = '×';
@@ -1268,17 +1340,38 @@
             removeBtn.onclick = (event) => {
                 event.preventDefault();
                 event.stopPropagation();
+                const liveIdx = getLiveIndex();
                 if (typeof removeAttachmentAt === 'function') {
-                    removeAttachmentAt(index);
+                    removeAttachmentAt(liveIdx);
                     return;
                 }
-                attachedFiles.splice(index, 1);
-                uiHelperFunctions.updateAttachmentPreview(attachedFiles, attachmentPreviewArea);
+                attachedFiles.splice(liveIdx, 1);
+                uiHelperFunctions.updateAttachmentPreview(attachedFiles, attachmentPreviewArea, null, options);
             };
             prevDiv.appendChild(removeBtn);
     
             attachmentPreviewArea.appendChild(prevDiv);
         });
+
+        pendingFiles.forEach(({ name, type }) => {
+            const pendingDiv = ownerDoc.createElement('div');
+            pendingDiv.className = 'attachment-preview-item';
+            pendingDiv.setAttribute('aria-busy', 'true');
+            pendingDiv.title = `${name} · 正在处理`;
+            const iconSpan = ownerDoc.createElement('span');
+            iconSpan.className = 'file-preview-icon';
+            iconSpan.innerHTML = uiHelperFunctions.resolveAttachmentFileVisual(name, type).iconMarkup;
+            const nameSpan = ownerDoc.createElement('span');
+            nameSpan.className = 'file-preview-name';
+            nameSpan.textContent = name.length > 20 ? name.substring(0, 17) + '...' : name;
+            pendingDiv.append(iconSpan, nameSpan);
+            attachmentPreviewArea.appendChild(pendingDiv);
+        });
+
+        const minSortableCount = options?.allowSingleItemDrag === true ? 1 : 2;
+        if (typeof options?.mountSortable === 'function' && attachedFiles.length >= minSortableCount) {
+            attachmentPreviewArea._vcpAttachmentSortable = options.mountSortable(attachmentPreviewArea);
+        }
     };
 
     /**
@@ -1573,8 +1666,13 @@
                     resolve(false);
                 } else if (e.key === 'Enter') {
                     e.preventDefault();
+                    // 长按打开弹窗的回车和输入法选词都不算回答
+                    if (e.repeat || e.isComposing || e.keyCode === 229) return;
+                    // 只认焦点所在的按钮，焦点在“取消”上时不能当成确认
+                    if (document.activeElement !== confirmBtn && document.activeElement !== cancelBtn) return;
+                    const confirmed = document.activeElement === confirmBtn;
                     cleanup();
-                    resolve(true);
+                    resolve(confirmed);
                 } else if (e.key === 'Tab') {
                     const focusables = [cancelBtn, confirmBtn];
                     const current = focusables.indexOf(document.activeElement);

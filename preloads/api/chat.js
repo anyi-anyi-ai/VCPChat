@@ -1,7 +1,7 @@
 'use strict';
 
-// 单聊：话题、聊天记录、发送与流式事件、附件（粘贴/拖拽/选择）、聊天记录文件监听。
-// 主进程：modules/ipc/chatHandlers.js、main.js（export-topic-as-markdown、watcher:*）、modules/ipc/musicHandlers.js（add-file-to-input）
+// 单聊：话题、聊天记录、聊天核心的命令与视图、附件（粘贴/拖拽/选择）、聊天记录文件监听。
+// 主进程：modules/ipc/chatHandlers.js、main.js（export-topic-as-markdown）、modules/ipc/musicHandlers.js（add-file-to-input）
 const { invoke, on, send } = require('../core/define');
 
 module.exports = {
@@ -20,7 +20,7 @@ module.exports = {
         assignTopicLibraryCategory: invoke('topic-library:main-assign-category', 'request'),
         getAgentTopics: invoke('get-agent-topics', 'agentId'),
         createNewTopicForAgent: invoke('create-new-topic-for-agent', 'agentId', 'topicName', 'isBranch'),
-        saveAgentTopicTitle: invoke('save-agent-topic-title', 'agentId', 'topicId', 'newTitle'),
+        saveAgentTopicTitle: invoke('save-agent-topic-title', 'agentId', 'topicId', 'newTitle', 'options'),
         regenerateAgentTopicTitle: invoke('regenerate-agent-topic-title', 'agentId', 'topicId'),
         saveAgentTopicMarker: invoke('save-agent-topic-marker', 'agentId', 'topicId', 'marker'),
         getTopicMarkerSettings: invoke('get-topic-marker-settings'),
@@ -28,6 +28,7 @@ module.exports = {
         onTopicMarkerSettingsUpdated: on('topic-marker-settings-updated'),
         deleteTopic: invoke('delete-topic', 'agentId', 'topicId'),
         setTopicUnread: invoke('set-topic-unread', 'agentId', 'topicId', 'unread'),
+        clearAgentAutoUnread: invoke('clear-agent-auto-unread', 'agentId'),
         getUnreadTopicCounts: invoke('get-unread-topic-counts'),
         saveTopicOrder: invoke('save-topic-order', 'agentId', 'orderedTopicIds'),
         searchTopicsByContent: invoke('search-topics-by-content', 'itemId', 'itemType', 'searchTerm'),
@@ -36,40 +37,27 @@ module.exports = {
         // 聊天记录
         getChatHistory: invoke('get-chat-history', 'agentId', 'topicId'),
         getTopicOutline: invoke('get-topic-outline', 'ownerId', 'topicId', 'mode'),
+        getTurnMarks: invoke('get-turn-marks', 'scope'),
+        onTurnMarksChanged: on('turn-marks-changed'),
+        setTurnMark: invoke('set-turn-mark', 'scope', 'messageId', 'color'),
         saveChatHistory: invoke('save-chat-history', 'agentId', 'topicId', 'history', 'options'),
         getOriginalMessageContent: invoke('get-original-message-content', 'itemId', 'itemType', 'topicId', 'messageId'),
-        onHistoryFileUpdated: on('history-file-updated'),
+        // 聊天核心：意图交给 Rust，正文由窗口直接订阅视图
+        chatCoreCommand: invoke('chat-core:command', 'name', 'body'),
+        chatCoreView: invoke('chat-core:view'),
+        chatCoreWaiting: invoke('chat-core:waiting'),
+        chatCoreCompacted: invoke('chat-core:compacted', 'topic', 'id'),
+        chatCorePrepareFailed: invoke('chat-core:prepare-failed', 'topic', 'id', 'error'),
+        onChatCorePrepare: on('chat-core:prepare'),
+        onChatCoreFinished: on('chat-core:finished'),
+        chatCoreViewing: send('chat-core:viewing', 'topic'),
+        // 核心进程的现状：{ status: starting|ready|restarting|blocked|stopped, code, message, attempt, retryAt }
+        getChatCoreState: invoke('chat-core:state'),
+        retryChatCore: invoke('chat-core:retry'),
+        onChatCoreState: on('chat-core:state'),
 
-        // 聊天记录文件监听：watcherBegin 取得租约，start/stop 携带租约令牌；令牌缺省为 null
-        watcherBegin: invoke('watcher:begin'),
-        watcherStart: invoke('watcher:start', (filePath, agentId, topicId, leaseToken = null) => [filePath, agentId, topicId, leaseToken]).roles('chat', 'utility'),
-        watcherStop: invoke('watcher:stop', (leaseToken = null) => [leaseToken]).roles('chat', 'utility'),
-
-        // 中央消息入场与暂挂队列
-        topicAdmissionList: invoke('topic-admission:list', 'scope'),
-        topicAdmissionSubmit: invoke('topic-admission:submit', 'request'),
-        topicAdmissionPersistAssistant: invoke('topic-admission:persist-assistant', 'scope', 'message'),
-        topicAdmissionCancelPending: invoke('topic-admission:cancel-pending', 'scope'),
-        topicAdmissionWithdraw: invoke('topic-admission:withdraw', 'scope', 'entryId'),
-        topicAdmissionResume: invoke('topic-admission:resume', 'scope'),
-        topicAdmissionReconcile: invoke('topic-admission:reconcile', 'scope', 'entryId'),
-        topicAdmissionAcquire: invoke('topic-admission:acquire', 'scope', 'token'),
-        topicAdmissionRelease: invoke('topic-admission:release', 'scope', 'token', 'outcome'),
-        topicAdmissionRelay: invoke('topic-admission:relay', 'scope', 'token', 'outcome'),
-        topicAdmissionCancelRelay: invoke('topic-admission:cancel-relay', 'scope', 'token'),
-        topicAdmissionAck: invoke('topic-admission:ack', 'token', 'error'),
-        topicAdmissionFail: invoke('topic-admission:fail', 'scope', 'token', 'error'),
-        topicAdmissionUncertain: invoke('topic-admission:uncertain', 'scope', 'token', 'error'),
-        onTopicAdmissionChanged: on('topic-admission:changed'),
-        onTopicAdmissionCommitted: on('topic-admission:committed'),
-        onTopicAdmissionAdvance: on('topic-admission:advance'),
-
-        // 发送与流式响应
-        sendToVCP: invoke('send-to-vcp', 'vcpUrl', 'vcpApiKey', 'messages', 'modelConfig', 'messageId', 'isGroupCall', 'context'),
-        onVCPStreamEvent: on('vcp-stream-event'),
-        onVCPStreamChunk: on('vcp-stream-chunk'),
+        // 中止窗口自己直接发给 VCP 的请求（上下文压缩）；聊天回复的停止走 chatCoreCommand('stop')
         interruptVcpRequest: invoke('interrupt-vcp-request', 'data'),
-        setToolLoopCompressionReady: invoke('tool-loop:compression-ready', 'messageId', 'needed'),
 
         // 附件与按话题草稿
         handleFilePaste: invoke('handle-file-paste', 'agentId', 'topicId', 'fileData'),
@@ -82,5 +70,6 @@ module.exports = {
         onAddFileToInput: on('add-file-to-input'),
         takeComposerDrafts: invoke('composer-drafts:take'),
         patchComposerDrafts: send('composer-drafts:patch', 'patch'),
+        saveComposerDrafts: invoke('composer-drafts:save', 'patch'),
     },
 };

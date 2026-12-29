@@ -17,8 +17,8 @@ const DEFAULT_INVITE = '[系统提示:] 话题中有新的伙伴留言，现在�
  * Source topic is only an optional textual return address, not an authenticated
  * provenance assertion. No OneRing/AA protocol is introduced here.
  */
-function createTopicSponsorDelivery({ admission, resolver, findAgent, prepareDispatchTopic, getPolicy = () => ({}) }) {
-    if (!admission?.submit || !resolver?.resolve || typeof findAgent !== 'function') {
+function createTopicSponsorDelivery({ submission, resolver, findAgent, prepareDispatchTopic, getPolicy = () => ({}) }) {
+    if (!submission?.submit || !resolver?.resolve || typeof findAgent !== 'function') {
         throw new TypeError('TopicSponsor delivery dependencies missing');
     }
     const resolveRegisteredAgent = async (query, byId = false) => {
@@ -53,7 +53,7 @@ function createTopicSponsorDelivery({ admission, resolver, findAgent, prepareDis
         let dispatch = null;
         let title;
         if (isDispatch) {
-            if (typeof prepareDispatchTopic !== 'function' || typeof admission.getDispatchReceipt !== 'function') {
+            if (typeof prepareDispatchTopic !== 'function') {
                 throw new Error('当前宿主未接通新话题派工');
             }
             if (args.topic_id !== undefined) throw new TypeError('new_topic 不接受目的 topic_id');
@@ -68,12 +68,13 @@ function createTopicSponsorDelivery({ admission, resolver, findAgent, prepareDis
                 key: hash(['TopicSponsor.new_topic', requestId]),
                 fingerprint: hash([sourceId, args.target_agent.trim(), Boolean(args.sender_id), senderQuery.trim(), title, body, flowlock]),
             };
-            const accepted = admission.getDispatchReceipt(dispatch.key, dispatch.fingerprint);
-            if (accepted) return dispatchResult(accepted, accepted.scope, accepted.messageId, flowlock);
         }
 
         // Unknown or ambiguous names must not silently impersonate the host.
-        const speaker = await resolveRegisteredAgent(senderQuery, Boolean(args.sender_id));
+        const virtual = require('./virtualTopics');
+        const external = typeof sourceId === 'string' && sourceId.startsWith('vtopic_');
+        if (external && isDispatch) throw new Error('虚拟来源仅支持回复已有话题');
+        const speaker = external ? { id:sourceId, name:`外部/${virtual.get(sourceId).actor}` } : await resolveRegisteredAgent(senderQuery, Boolean(args.sender_id));
         let target;
         if (isDispatch) {
             await resolver.resolve({ topicId: sourceId });
@@ -83,11 +84,15 @@ function createTopicSponsorDelivery({ admission, resolver, findAgent, prepareDis
             });
         } else {
             // Legacy owner/type fields and tracing signatures never constrain the destination lookup.
+            if (typeof args.topic_id === 'string' && args.topic_id.startsWith('vtopic_')) {
+                if (sourceId && !external) await resolver.resolve({ topicId:sourceId });
+                return virtual.deliver(args.topic_id,speaker,sourceId,body);
+            }
             target = await resolver.resolve({ topicId: args.topic_id });
             if (sourceId !== undefined && (typeof sourceId !== 'string' || !sourceId.trim())) {
                 throw new TypeError('source_topic_id 无效');
             }
-            if (sourceId) await resolver.resolve({ topicId: sourceId });
+            if (sourceId && !external) await resolver.resolve({ topicId: sourceId });
         }
         const prefix = `[${speaker.name}的发言]`;
         let content = body.startsWith(prefix) ? body : `${prefix}:\n${body}`;
@@ -96,6 +101,7 @@ function createTopicSponsorDelivery({ admission, resolver, findAgent, prepareDis
         // A self-post in its own source topic may persist but never self-wake.
         const selfPost = sourceId === target.scope.topicId && target.scope.itemType === 'agent'
             && target.scope.itemId === speaker.id;
+        const triggersReply = isDispatch || (policy.enabled === true && !selfPost);
         const message = {
             id: `msg_${dispatch ? dispatch.key.slice(0, 32) : randomUUID()}`, role: 'assistant', name: speaker.name, agentId: speaker.id,
             avatarUrl: speaker.avatarUrl || null,
@@ -103,18 +109,28 @@ function createTopicSponsorDelivery({ admission, resolver, findAgent, prepareDis
             content, timestamp: Date.now(), isThinking: false, finishReason: 'completed',
             isGroupMessage: target.scope.itemType === 'group',
             ...(target.scope.itemType === 'group' ? { groupId: target.scope.itemId, topicId: target.scope.topicId } : {}),
-            _metadata: { createdBy: 'plugin', isPluginReply: true,
-                speaker_agent_id: speaker.id, speaker_name: speaker.name },
+            _metadata: {
+                createdBy: 'plugin',
+                isPluginReply: true,
+                speaker_agent_id: speaker.id,
+                speaker_name: speaker.name,
+                ...(target.scope.itemType !== 'group' && triggersReply ? { isPluginIntent: true } : {}),
+            },
         };
-        const accepted = await admission.submit({
+        const accepted = await submission.submit({
             scope: target.scope, message,
             requestId,
-            triggerPolicy: isDispatch || (policy.enabled === true && !selfPost) ? 'reply' : 'none',
+            ...(dispatch && target.scope.itemType !== 'group' ? { dispatch } : {}),
+            triggerPolicy: triggersReply ? 'reply' : 'none',
             invitePrompt: isDispatch
                 ? '[系统提示:] 这是从另一个话题派来的独立任务。请按首条留言推进；需要回报时，使用 TopicSponsor 回复来源话题。'
                 : policy.prompt || DEFAULT_INVITE,
-        }, dispatch);
-        if (isDispatch) return dispatchResult(accepted, accepted.scope || target.scope, accepted.messageId || message.id, flowlock);
+        });
+        if (isDispatch) {
+            // 同一请求重发：话题凭配置里的 taskDispatch 认出，首条留言凭核心的回执认出（内容不同时核心拒绝）。
+            return dispatchResult({ ...accepted, accepted: true, replayed: target.replayed === true || accepted.replayed === true },
+                target.scope, message.id, flowlock);
+        }
         return {
             ...accepted, topic_id: target.scope.topicId,
             target_id: target.scope.itemId, target_type: target.scope.itemType,

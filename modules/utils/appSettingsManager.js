@@ -320,6 +320,8 @@ class SettingsManager extends EventEmitter {
             streamAnimationPreset: 'slide-left',
             streamAnimationDurationMs: 500,
             streamAnimationCustomCss: '',
+            topicSwitchInstant: false,
+            topicResumeReading: false,
             uiMode: 'next',
             showTopbarWeather: true,
             showComposerContextPressure: true,
@@ -396,7 +398,6 @@ class SettingsManager extends EventEmitter {
                 providerKey: ''
             },
             enableDistributedServer: true,
-            ChatDataServiceEnabled: true,
             ChatDataServiceNotifyEnabled: true,
             ChatDataServiceTantivyEnabled: true,
             MobileSyncUseCentralIndex: true,

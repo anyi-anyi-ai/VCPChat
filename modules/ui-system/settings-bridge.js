@@ -41,6 +41,9 @@ import {
     releaseAllAgentModelPickers,
 } from './settings/agent-model-picker.js';
 import { addTypedNetworkPathInput, ensureTypedSettingsService, ensureRustAssistantUiService, ensureForumConfigUiService, ensureAssistantRuntimeUiService, mountTypedSettingsConsumer, mountTypedForumFieldOwner, mountTypedFieldOwner, flushTypedOwners, flushTypedForumFields, teardownTypedOwners, disposeTypedSettings } from './typed-field-owners.js';
+import { attachFloatingWindow } from './floating-window.js';
+
+const floatingAttachments = new WeakMap();
 
 // Per-modal shell state is keyed by modal root so teardown can restore the
 // exact original business nodes/classes after the canonical tree is removed.
@@ -92,8 +95,9 @@ function syncGlobalSettingsHost() {
     // automation/tests; all styling is owned by the unified surface marker.
     if (!failed) modal?.classList.add('vcp-global-settings-surface');
     if (modal) {
+        const isFloating = modal.classList.contains('modal-floating-nonmodal');
         modal.setAttribute('role', 'dialog');
-        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-modal', isFloating ? 'false' : 'true');
         if (!modal.hasAttribute('tabindex')) modal.setAttribute('tabindex', '-1');
     }
     return modal;
@@ -159,7 +163,8 @@ function deactivateGlobalSettingsSurface(modal, error) {
     // syncGlobalSettingsHost），teardown 时随 surface 一并清除。
     modal.dataset.vcpSurfaceProjectionFailed = 'true';
     document.documentElement.classList.remove('vcp-global-settings-host');
-    modal.classList.remove('vcp-global-settings-surface');
+    modal.classList.remove('vcp-global-settings-surface', 'modal-floating-nonmodal');
+    modal.setAttribute('aria-modal', 'true');
     for (const [selector, legacyClass] of [
         ['.vcp-uiux-settings-panel', 'vcp-settings-source-panel'],
         ['.vcp-uiux-settings-nav', 'vcp-settings-source-nav'],
@@ -354,15 +359,35 @@ function enhanceGlobalSettings(root, form) {
     ];
     runSettingsPipeline(steps);
     ensureSettingsAccessibility(root);
-    if (root.dataset.vcpSettingsFocusBound !== 'true') {
-        root.addEventListener('keydown', trapSettingsFocus);
-        root.dataset.vcpSettingsFocusBound = 'true';
-        ensurePresentationScope()?.own(() => {
-            root.removeEventListener('keydown', trapSettingsFocus);
-            delete root.dataset.vcpSettingsFocusBound;
-        }, 'settings-focus-trap', 'ui-presentation');
+    const isFloating = root.classList.contains('modal-floating-nonmodal');
+    if (isFloating) {
+        if (!floatingAttachments.has(root)) {
+            const handle = attachFloatingWindow(root, {
+                storageKey: 'vcp_floating_modal_globalSettingsModal',
+                minWidth: 560,
+                minHeight: 360,
+            });
+            if (handle) {
+                floatingAttachments.set(root, handle);
+                ensurePresentationScope()?.own(() => {
+                    handle.destroy();
+                    floatingAttachments.delete(root);
+                }, 'settings-floating-window', 'ui-presentation');
+            }
+        } else {
+            floatingAttachments.get(root)?.sync();
+        }
+    } else {
+        if (root.dataset.vcpSettingsFocusBound !== 'true') {
+            root.addEventListener('keydown', trapSettingsFocus);
+            root.dataset.vcpSettingsFocusBound = 'true';
+            ensurePresentationScope()?.own(() => {
+                root.removeEventListener('keydown', trapSettingsFocus);
+                delete root.dataset.vcpSettingsFocusBound;
+            }, 'settings-focus-trap', 'ui-presentation');
+        }
+        focusSettingsModal(root);
     }
-    focusSettingsModal(root);
 }
 
 // M5-c pass3：uiux-inputs pass 退役——单行输入的 Input 原语包裹
@@ -498,18 +523,23 @@ function bindIdentityNameEditor(form) {
     syncName();
     const listenIdentity = (target, type, handler, label) => shellScope ? shellScope.listen(target, type, handler, undefined, label) : target.addEventListener(type, handler);
     listenIdentity(nameEdit, 'click', () => setEditing(nameEdit.dataset.vcpIdentityNameEditing !== 'true'), 'identity-name-edit');
-    if (nameCancel) {
-        listenIdentity(nameCancel, 'click', () => {
-            nameInput.value = nameEdit.dataset.vcpIdentityNameOriginal || nameInput.value;
-            syncName();
-            setEditing(false);
-        }, 'identity-name-cancel');
-    }
+    const cancelEditing = () => {
+        const original = nameEdit.dataset.vcpIdentityNameOriginal;
+        if (original !== undefined && nameInput.value !== original) {
+            nameInput.value = original;
+            // 输入过程中自动保存可能已写入改到一半的名字，还原也要通知它
+            nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        syncName();
+        setEditing(false);
+    };
+    if (nameCancel) listenIdentity(nameCancel, 'click', cancelEditing, 'identity-name-cancel');
     listenIdentity(nameInput, 'input', syncName, 'identity-name-input');
     listenIdentity(nameInput, 'vcp-uiux-sync', syncName, 'identity-name-sync');
     listenIdentity(nameInput, 'keydown', event => {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key === 'Enter') { event.preventDefault(); setEditing(false); }
-        if (event.key === 'Escape') { event.preventDefault(); syncName(); setEditing(false); }
+        if (event.key === 'Escape') { event.preventDefault(); cancelEditing(); }
     }, 'identity-name-keys');
     nameEdit.dataset.vcpIdentityNameBound = 'true';
     shellScope?.own(() => {
@@ -625,7 +655,7 @@ function mountSettingsShell(root) {
     title.classList.add('vcp-uiux-settings-nav-title');
     title.id ||= 'vcpSettingsNavTitle';
     panel.setAttribute('role', 'dialog');
-    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-modal', root.classList.contains('modal-floating-nonmodal') ? 'false' : 'true');
     panel.setAttribute('aria-labelledby', title.id);
     nav.setAttribute('aria-label', '全局设置');
     const search = document.createElement('div');

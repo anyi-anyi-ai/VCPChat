@@ -10,7 +10,8 @@ const os = require('os');
 const mime = require('mime-types');
 const chokidar = require('chokidar');
  // const { ipcMain } = require('electron'); // This was incorrect. ipcMain should be injected.
- const pluginManager = require('./Plugin.js');
+const pluginManager = require('./Plugin.js');
+const { ensureEnvFileSync } = require('./shared/envBootstrap.js');
 const GENERATED_LISTS_CONFIG_PATH = path.join(__dirname, '..', 'AppData', 'generated_lists', 'config.env');
 const MUSIC_PLAYLIST_FILE_PATH = path.join(__dirname, '..', 'AppData', 'songlist.json');
 
@@ -61,6 +62,7 @@ class DistributedServer {
         this.scriptoriumAgentControl = config.scriptoriumAgentControl || null;
         this.scholarAgent = config.scholarAgent || null;
         this.pluginAgentOperationService = config.pluginAgentOperationService || null;
+        this.updateTurnBookmarks = config.updateTurnBookmarks;
         this.chartService = config.chartService || null;
         this.gameService = config.gameService || null;
         this.workspaceService = config.workspaceService || null; // 工作区只读门面（白名单来源）
@@ -84,6 +86,8 @@ class DistributedServer {
             ? next()
             : defaultUrlencodedParser(req, res, next));
         this.maxReconnectInterval = 60000;
+        this.heartbeatIntervalMs = 30000;
+        this.maxMissedHeartbeats = 2;
         this.reconnectTimeoutId = null; // To keep track of the reconnect timeout
         this.stopped = false; // Flag to prevent reconnection when stopped manually
         this.stopPromise = null;
@@ -133,10 +137,12 @@ class DistributedServer {
         if (this.stopped) return;
         console.log(`[${this.serverName}] Initializing...`);
 
-        // Load server-specific config
-        const serverConfigPath = path.join(__dirname, 'config.env');
+        // Load server-specific config (bootstrap from config.env.example on first run)
+        const { activePath: serverConfigPath } = ensureEnvFileSync(__dirname, {
+            pairs: [['config.env', 'config.env.example']],
+        });
         try {
-            if (fsSync.existsSync(serverConfigPath)) {
+            if (serverConfigPath && fsSync.existsSync(serverConfigPath)) {
                 const serverEnv = dotenv.parse(fsSync.readFileSync(serverConfigPath));
                 if (serverEnv.ServerName && serverEnv.ServerName.trim()) {
                     this.serverName = serverEnv.ServerName.trim();
@@ -168,6 +174,7 @@ class DistributedServer {
             scriptoriumAgentControl: this.scriptoriumAgentControl,
             scholarAgent: this.scholarAgent,
             pluginAgentOperationService: this.pluginAgentOperationService,
+            updateTurnBookmarks: this.updateTurnBookmarks,
             chartService: this.chartService,
             gameService: this.gameService,
             workspaceService: this.workspaceService,
@@ -182,6 +189,7 @@ class DistributedServer {
 
             // 注入端口到插件管理器，用于构造回调 URL
             pluginManager.setServerPort(this.port);
+            require('./forgeGateway')(this.app, pluginManager, this.workspaceService);
 
             // 注册异步插件回调接口
             this.app.post('/plugin/callback', (req, res) => {
@@ -303,7 +311,9 @@ class DistributedServer {
         const maxPayloadBytes = (Number.isFinite(configuredMaxPayloadMB) && configuredMaxPayloadMB > 0
             ? configuredMaxPayloadMB
             : 256) * 1024 * 1024;
-        this.ws = new WebSocket(connectionUrl, { maxPayload: maxPayloadBytes });
+        const socket = new WebSocket(connectionUrl, { maxPayload: maxPayloadBytes });
+        this.ws = socket;
+        this.watchConnection(socket);
 
         this.ws.on('open', async () => {
             console.log(`[${this.serverName}] Successfully connected to main server.`);
@@ -330,6 +340,40 @@ class DistributedServer {
         this.ws.on('error', (error) => {
             console.error(`[${this.serverName}] WebSocket client error:`, error.message);
             // 'close' 事件会自动被触发，所以这里不需要额外的处理
+        });
+    }
+
+    /**
+     * 网络抖动时对端的关闭通知可能丢失，本地仍显示已连接，工具却已被主服务器注销。
+     * 定期 ping，连续多次没有任何回应就断开，走原有的重连和重新登记。
+     */
+    watchConnection(socket) {
+        let timer = null;
+        let transport = null;
+        let missed = 0;
+        let bytesRead = 0;
+        let buffered = 0;
+        const beat = () => {
+            if (socket.readyState !== WebSocket.OPEN) {
+                clearInterval(timer);
+                return;
+            }
+            // 收到过数据，或积压的数据正在减少（慢链路上传大结果），都说明连接还活着
+            const alive = (transport?.bytesRead ?? 0) !== bytesRead || socket.bufferedAmount < buffered;
+            bytesRead = transport?.bytesRead ?? 0;
+            buffered = socket.bufferedAmount;
+            missed = alive ? 0 : missed + 1;
+            if (missed > this.maxMissedHeartbeats) {
+                console.warn(`[${this.serverName}] Main server stopped responding. Dropping the connection to reconnect.`);
+                socket.terminate();
+                return;
+            }
+            socket.ping();
+        };
+        socket.on('upgrade', response => { transport = response.socket; });
+        socket.on('open', () => {
+            timer = setInterval(beat, this.heartbeatIntervalMs);
+            timer.unref?.();
         });
     }
 

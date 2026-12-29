@@ -18,6 +18,7 @@
 
 import { createSidePaneRootScope, pollWhileVisible } from './side-pane-occurrence.js';
 import { moveMenuFocus } from './menu-position.js';
+import { openToolRecordViewerModal } from '../tool-record-viewer-modal.js';
 import {
     ROLE_LABELS, formatClockTime, formatDateTime, formatDuration, finishReasonLabel, effectiveFinishReason, sourceLabel,
     buildTimeline, summarizeRecords, buildSearchIndex, findTextMatches,
@@ -100,23 +101,38 @@ function createFoldMemory(win) {
         if (bucket && Array.isArray(bucket.calls)) {
             for (const id of bucket.calls) if (typeof id === 'string') calls.set(id, { open: true, commandVersion: 0 });
         }
+        if (bucket && Array.isArray(bucket.closedCalls)) {
+            for (const id of bucket.closedCalls) if (typeof id === 'string') calls.set(id, { open: false, commandVersion: 0 });
+        }
         if (bucket && Array.isArray(bucket.subRounds)) {
             for (const id of bucket.subRounds) if (typeof id === 'string') subRounds.set(id, { open: true, commandVersion: 0 });
+        }
+        if (bucket && Array.isArray(bucket.closedSubRounds)) {
+            for (const id of bucket.closedSubRounds) if (typeof id === 'string') subRounds.set(id, { open: false, commandVersion: 0 });
         }
         if (bucket && Array.isArray(bucket.rows)) {
             for (const [key] of normalizeRowEntries(bucket.rows)) rows.set(key, { open: true, commandVersion: 0 });
         }
         return { calls, subRounds, rows };
     };
+    const isEmptyBucket = (bucket) => (
+        bucket.calls.length === 0
+        && bucket.closedCalls.length === 0
+        && bucket.subRounds.length === 0
+        && bucket.closedSubRounds.length === 0
+        && bucket.rows.length === 0
+    );
     const updateBucket = (sessionKey, mutate) => {
         if (!sessionKey) return;
         const store = readAll();
         if (!store) {
-            const bucket = fallback.get(sessionKey) || { updatedAt: 0, calls: [], subRounds: [], rows: [] };
+            const bucket = fallback.get(sessionKey) || { updatedAt: 0, calls: [], closedCalls: [], subRounds: [], closedSubRounds: [], rows: [] };
+            if (!Array.isArray(bucket.closedCalls)) bucket.closedCalls = [];
+            if (!Array.isArray(bucket.closedSubRounds)) bucket.closedSubRounds = [];
             if (!Array.isArray(bucket.rows)) bucket.rows = [];
             mutate(bucket);
             bucket.updatedAt = Date.now();
-            if (bucket.calls.length === 0 && bucket.subRounds.length === 0 && bucket.rows.length === 0) fallback.delete(sessionKey);
+            if (isEmptyBucket(bucket)) fallback.delete(sessionKey);
             else fallback.set(sessionKey, bucket);
             return;
         }
@@ -125,20 +141,24 @@ function createFoldMemory(win) {
             ? {
                 updatedAt: 0,
                 calls: Array.isArray(raw.calls) ? [...raw.calls] : [],
+                closedCalls: Array.isArray(raw.closedCalls) ? [...raw.closedCalls] : [],
                 subRounds: Array.isArray(raw.subRounds) ? [...raw.subRounds] : [],
+                closedSubRounds: Array.isArray(raw.closedSubRounds) ? [...raw.closedSubRounds] : [],
                 rows: normalizeRowEntries(raw.rows)
             }
-            : { updatedAt: 0, calls: [], subRounds: [], rows: [] };
+            : { updatedAt: 0, calls: [], closedCalls: [], subRounds: [], closedSubRounds: [], rows: [] };
         mutate(bucket);
         bucket.updatedAt = Date.now();
-        if (bucket.calls.length === 0 && bucket.subRounds.length === 0 && bucket.rows.length === 0) delete store[sessionKey];
+        if (isEmptyBucket(bucket)) delete store[sessionKey];
         else store[sessionKey] = bucket;
         writeAll(store);
     };
-    const toggleList = (list, key, open, limit) => {
-        const next = list.filter(item => item !== key);
-        if (open) next.push(key);
-        return pruneArray(next, limit);
+    const toggleSignedList = (openList, closedList, key, open, limit) => {
+        const nextOpen = openList.filter(item => item !== key);
+        const nextClosed = closedList.filter(item => item !== key);
+        if (open) nextOpen.push(key);
+        else nextClosed.push(key);
+        return [pruneArray(nextOpen, limit), pruneArray(nextClosed, limit)];
     };
     const toggleRowList = (list, key, role, open, limit) => {
         const next = list.filter(item => item[0] !== key);
@@ -149,11 +169,15 @@ function createFoldMemory(win) {
         loadSession,
         setCallOpen(sessionKey, callId, open) {
             if (!callId) return;
-            updateBucket(sessionKey, bucket => { bucket.calls = toggleList(bucket.calls, callId, open, MAX_FOLD_MEMORY_CALLS); });
+            updateBucket(sessionKey, bucket => {
+                [bucket.calls, bucket.closedCalls] = toggleSignedList(bucket.calls, bucket.closedCalls, callId, open, MAX_FOLD_MEMORY_CALLS);
+            });
         },
         setSubRoundOpen(sessionKey, subRoundId, open) {
             if (!subRoundId) return;
-            updateBucket(sessionKey, bucket => { bucket.subRounds = toggleList(bucket.subRounds, subRoundId, open, MAX_FOLD_MEMORY_SUBROUNDS); });
+            updateBucket(sessionKey, bucket => {
+                [bucket.subRounds, bucket.closedSubRounds] = toggleSignedList(bucket.subRounds, bucket.closedSubRounds, subRoundId, open, MAX_FOLD_MEMORY_SUBROUNDS);
+            });
         },
         setRowOpen(sessionKey, rowKey, role, open) {
             if (!rowKey) return;
@@ -164,7 +188,11 @@ function createFoldMemory(win) {
             updateBucket(sessionKey, bucket => { bucket.rows = bucket.rows.filter(item => item[1] !== role); });
         },
         clearRows(sessionKey) {
-            updateBucket(sessionKey, bucket => { bucket.rows = []; });
+            updateBucket(sessionKey, bucket => {
+                bucket.rows = [];
+                bucket.closedCalls = [];
+                bucket.closedSubRounds = [];
+            });
         },
         clearSession(sessionKey) {
             if (!sessionKey) return;
@@ -215,6 +243,7 @@ export function createModelTrajectorySideProvider({
          */
         async openModelTrajectoryTab({ requestId = null, conversation = null } = {}) {
             if (!sidePaneController) return null;
+            const existingInstances = new Set(instances);
             requestedRequestId = requestId;
             pinnedConversation = trajectoryKeyFor(conversation) ? conversation : null;
             const handle = await sidePaneController.openTab({
@@ -226,9 +255,20 @@ export function createModelTrajectorySideProvider({
                 scopeMode: 'global'
             });
             sidePaneController.setVisible?.(true);
-            for (const instance of instances) instance.show(requestId);
+            for (const instance of instances) {
+                if (existingInstances.has(instance) || requestedRequestId !== null) {
+                    instance.show(requestId);
+                }
+            }
             handle?.focus?.();
             return handle;
+        },
+
+        syncTrajectoryTurn(options = {}) {
+            for (const instance of instances) {
+                if (instance.syncTurn?.(options)) return true;
+            }
+            return false;
         },
 
         async mountTab(tab, viewElement, { scope: viewScope = null, restoredState = null, occurrence = null } = {}) {
@@ -239,6 +279,11 @@ export function createModelTrajectorySideProvider({
             // 卡片和菜单项每次渲染都重建，它们自己的监听跟着元素一起丢弃，不挂到 own 上，免得记录越积越多
             const own = createSidePaneRootScope(viewScope, 'model-trajectory');
             const disposed = () => !own.active;
+            let activeViewer = null;
+            own.own(() => {
+                try { activeViewer?.close?.(); } catch (_err) { /* ignore */ }
+                activeViewer = null;
+            }, 'tool-record-viewer');
 
             const h = (tag, className, text) => {
                 const node = doc.createElement(tag);
@@ -304,6 +349,10 @@ export function createModelTrajectorySideProvider({
             /** @type {Map<string, {el: HTMLElement, sig: string, rows: Array<{key: string, update: () => void}>, built: boolean, ensure: () => boolean, updateFold: () => void}>} */
             let cardCache = new Map();
             let stickToBottom = true;
+            let navigatorSyncArmed = false;
+            let syncHighlightKey = null;
+            let cancelSyncHighlightFade = null;
+            let syncScrollIgnoreUntil = 0;
             let suppressScrollSync = false;
             let pendingProgrammaticScroll = false;
             let lastPinnedScrollTop = 0;
@@ -425,7 +474,29 @@ export function createModelTrajectorySideProvider({
                     writeScrollTop(targetTop);
                 }
             };
-            own.own(() => cancelProgrammaticScrollReset?.(), 'programmatic-scroll-reset');
+            const clearSyncHighlight = () => {
+                cancelSyncHighlightFade?.();
+                cancelSyncHighlightFade = null;
+                const prevKey = syncHighlightKey;
+                syncHighlightKey = null;
+                if (prevKey) cardCache.get(prevKey)?.el?.classList?.remove('is-sync-highlight');
+            };
+            const armSyncHighlightFade = () => {
+                if (!syncHighlightKey || cancelSyncHighlightFade || disposed()) return;
+                cancelSyncHighlightFade = own.timeout(() => {
+                    cancelSyncHighlightFade = null;
+                    clearSyncHighlight();
+                }, 2500, 'sync-highlight-fade');
+            };
+            own.own(() => {
+                cancelProgrammaticScrollReset?.();
+                cancelSyncHighlightFade?.();
+                cancelSyncHighlightFade = null;
+            }, 'programmatic-scroll-reset');
+            own.listen(doc, 'wheel', () => {
+                if (loading || !syncHighlightKey || disposed()) return;
+                armSyncHighlightFade();
+            }, { passive: true });
 
             // 卡片懒构建：没有 IntersectionObserver（比如测试环境）时退回一次全部构建
             const buildObserver = typeof win.IntersectionObserver === 'function'
@@ -466,14 +537,24 @@ export function createModelTrajectorySideProvider({
             own.listen(win, 'focus', () => {
                 if (!doc.hidden && isTabVisible() && !disposed() && !staleWhileHidden) syncScrollOnReveal();
             });
+            own.listen(scroller, 'wheel', () => {
+                if (loading || !isScrollerVisible()) return;
+                navigatorSyncArmed = false;
+                armSyncHighlightFade();
+            }, { passive: true });
             own.listen(scroller, 'scroll', () => {
                 if (suppressScrollSync || loading || !isScrollerVisible()) return;
                 if (scroller.scrollTop !== searchJumpTop) searchJumpTop = null;
                 if (pendingProgrammaticScroll && Math.abs(scroller.scrollTop - lastPinnedScrollTop) <= 4) return;
+                const wasProgrammatic = pendingProgrammaticScroll;
                 pendingProgrammaticScroll = false;
                 stickToBottom = isNearBottom();
                 knownScrollTop = scroller.scrollTop;
                 restoredScrollTop = null;
+                if (!wasProgrammatic && syncScrollIgnoreUntil <= Date.now()) {
+                    navigatorSyncArmed = false;
+                    armSyncHighlightFade();
+                }
             }, { passive: true });
 
             // ---------------------------------------------------------------- 展开状态（command / override 版本号）
@@ -573,8 +654,28 @@ export function createModelTrajectorySideProvider({
                 expandedFullRows.clear();
             }, 'row-measure-frame');
 
+            const openToolViewer = (itemKey, rowKey) => {
+                try { activeViewer?.close?.(); } catch (_err) { /* ignore */ }
+                activeViewer = openToolRecordViewerModal({
+                    items: items.slice(),
+                    initialItemKey: itemKey,
+                    initialRowKey: rowKey,
+                    sessionKey,
+                    fetchRecords: typeof api?.modelTrajectoryGetToolRecords === 'function'
+                        ? async ({ sessionKey: sk, ids, forceRefresh }) => {
+                            const res = await api.modelTrajectoryGetToolRecords(sk, ids, { forceRefresh });
+                            if (res?.success) return res.data;
+                            return { records: {}, missingIds: ids, authStatus: 'network-error', errorMessage: res?.error || '读取记录失败' };
+                        }
+                        : null,
+                    win,
+                    doc,
+                    onClose: () => { activeViewer = null; }
+                });
+            };
+
             // ---------------------------------------------------------------- 行
-            function createRow({ expansionKey, message, role, visualRole: forcedRole, roleLabel, record, alt, timestamp }) {
+            function createRow({ expansionKey, message, role, visualRole: forcedRole, roleLabel, record, alt, itemKey, rowKey, timestamp }) {
                 const visualRole = visualRoleOf(message, forcedRole);
                 const metadata = toolMetadata(message);
                 const hasError = toolHasError(message);
@@ -584,6 +685,7 @@ export function createModelTrajectorySideProvider({
                 const row = h('div', `side-traj-row role-${visualRole}${alt ? ' alt' : ''}`);
                 row.dataset.trajectorySearchTargetKey = expansionKey;
                 row.dataset.trajectoryRole = visualRole;
+                if (metadata.recordIds) row.dataset.tcrId = metadata.recordIds;
 
                 const head = h('div', 'side-traj-row-head');
                 head.setAttribute('role', 'button');
@@ -597,11 +699,12 @@ export function createModelTrajectorySideProvider({
                 }
                 const preview = h('span', 'side-traj-preview', messagePreview(message));
                 preview.dataset.trajectorySearchField = 'content';
+                if (metadata.recordIds) preview.title = `记录ID: ${metadata.recordIds}`;
                 body.appendChild(preview);
                 if (metadata.names) {
                     const badge = h('span', 'side-traj-badge', metadata.names);
                     badge.dataset.trajectorySearchField = 'tool-name';
-                    badge.title = metadata.names;
+                    badge.title = metadata.recordIds ? `${metadata.names} · ${metadata.recordIds}` : metadata.names;
                     body.appendChild(badge);
                 }
                 if (metadata.ids) {
@@ -624,7 +727,21 @@ export function createModelTrajectorySideProvider({
                     }
                 }, 'side-traj-row-copy', { inline: true });
                 copyBtn.disabled = !copyText;
-                head.append(chevron, label, body, meta, copyBtn);
+                copyBtn.addEventListener('keydown', event => {
+                    if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+                });
+                if (visualRole === 'tool-result' && itemKey && rowKey) {
+                    const viewBtn = iconButton('open_in_new', '大屏查看输入与完整输出', event => {
+                        event.stopPropagation();
+                        openToolViewer(itemKey, rowKey);
+                    }, 'side-traj-row-view', { inline: true });
+                    viewBtn.addEventListener('keydown', event => {
+                        if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+                    });
+                    head.append(chevron, label, body, meta, viewBtn, copyBtn);
+                } else {
+                    head.append(chevron, label, body, meta, copyBtn);
+                }
 
                 const expanded = h('div', 'side-traj-expanded');
                 const shell = h('div', 'side-traj-expanded-shell');
@@ -784,7 +901,7 @@ export function createModelTrajectorySideProvider({
                 const { record } = item;
                 const rows = [];
                 const subRounds = [];
-                const entry = { el: null, sig: '', rows, built: false, ensure: () => false, updateFold: () => {} };
+                const entry = { el: null, sig: '', rows, built: false, ensure: () => false, updateFold: () => {}, setIndex: () => {} };
                 const card = h('li', 'side-traj-call');
                 card.dataset.trajectoryCall = item.key;
                 if (record.requestId) card.dataset.requestId = record.requestId;
@@ -794,7 +911,8 @@ export function createModelTrajectorySideProvider({
                 bar.setAttribute('role', 'button');
                 bar.tabIndex = 0;
                 bar.appendChild(icon('chevron_right', 'side-traj-chevron'));
-                bar.appendChild(h('span', 'side-traj-call-index', String(index + 1).padStart(2, '0')));
+                const indexEl = h('span', 'side-traj-call-index', String(index + 1).padStart(2, '0'));
+                bar.appendChild(indexEl);
                 const sourceWrap = h('span', 'side-traj-call-source');
                 const source = h('span', 'side-traj-call-source-title', sourceLabel(record.source));
                 const agentName = record.source?.agentName;
@@ -876,12 +994,14 @@ export function createModelTrajectorySideProvider({
                 const updateFold = () => {
                     const open = computeCardOpen();
                     card.classList.toggle('open', open);
+                    card.classList.toggle('is-sync-highlight', Boolean(syncHighlightKey && item.key === syncHighlightKey));
                     bar.setAttribute('aria-expanded', String(open));
                     const matchKey = activeMatch()?.expansionKey || null;
                     for (const sr of subRounds) sr.update(matchKey);
                 };
                 const toggleCard = () => {
                     if (win.getSelection?.()?.toString()) return;
+                    navigatorSyncArmed = false;
                     const nextOpen = !computeCardOpen();
                     if (!nextOpen && record.id === transientRevealedCallId) transientRevealedCallId = null;
                     if (record.id) {
@@ -901,6 +1021,10 @@ export function createModelTrajectorySideProvider({
                 entry.el = card;
                 entry.isOpen = computeCardOpen;
                 entry.updateFold = updateFold;
+                entry.setIndex = nextIndex => {
+                    const nextText = String(nextIndex + 1).padStart(2, '0');
+                    if (indexEl.textContent !== nextText) indexEl.textContent = nextText;
+                };
                 entry.ensure = () => {
                     if (entry.built) return false;
                     entry.built = true;
@@ -926,22 +1050,22 @@ export function createModelTrajectorySideProvider({
                 bar.appendChild(h('span', 'side-traj-subround-title', sr.label || `Round ${sr.index}`));
 
                 let callCount = 0;
-                let hasResult = false;
+                let resultCount = 0;
                 let hasProse = false;
                 let hasReasoning = false;
                 for (const itemRow of groupRows) {
                     if (itemRow.visualRole === 'tool-call') callCount += 1;
-                    else if (itemRow.visualRole === 'tool-result') hasResult = true;
+                    else if (itemRow.visualRole === 'tool-result') resultCount += 1;
                     else if (itemRow.visualRole === 'assistant') hasProse = true;
                     else if (itemRow.visualRole === 'reasoning') hasReasoning = true;
                 }
                 const summaryParts = [];
                 if (callCount > 0) summaryParts.push(`${callCount} 工具调用`);
-                if (hasResult) summaryParts.push('工具结果');
+                if (resultCount > 0) summaryParts.push(resultCount > 1 ? `${resultCount} 工具结果` : '工具结果');
                 if (sr.isFinal && hasProse) summaryParts.push('最终答复');
-                else if (hasProse && callCount === 0 && !hasResult) summaryParts.push('回复');
-                else if (hasReasoning && callCount === 0 && !hasResult && !hasProse) summaryParts.push('思考');
-                if (status === 'running' && !hasResult && !sr.isFinal) summaryParts.push('进行中');
+                else if (hasProse && callCount === 0 && !resultCount) summaryParts.push('回复');
+                else if (hasReasoning && callCount === 0 && !resultCount && !hasProse) summaryParts.push('思考');
+                if (status === 'running' && !resultCount && !sr.isFinal) summaryParts.push('进行中');
                 bar.appendChild(h('span', 'side-traj-subround-summary', summaryParts.join(' · ')));
 
                 const usageMeta = formatSubRoundUsageMeta(sr, status);
@@ -963,6 +1087,7 @@ export function createModelTrajectorySideProvider({
                         expansionKey: outputRowKey(group.timelineItem, outputRow), message: outputRow.message, role: 'assistant',
                         visualRole: outputRow.visualRole === 'reasoning' ? 'reasoning' : undefined,
                         roleLabel: outputRow.roleLabel, record, alt: idx % 2 === 1,
+                        itemKey: group.timelineItem?.key, rowKey: outputRow.key,
                         timestamp: outputRow.timestamp
                     });
                     rowKeys.add(row.key);
@@ -1044,6 +1169,7 @@ export function createModelTrajectorySideProvider({
                                 expansionKey: outputRowKey(item, outputRow), message: outputRow.message, role: 'assistant',
                                 visualRole: outputRow.visualRole === 'reasoning' ? 'reasoning' : undefined,
                                 roleLabel: outputRow.roleLabel, record, alt: (item.inputMessages.length + flatIndex) % 2 === 1,
+                                itemKey: item?.key, rowKey: outputRow.key,
                                 timestamp: outputRow.timestamp
                             });
                             flatIndex += 1;
@@ -1074,7 +1200,7 @@ export function createModelTrajectorySideProvider({
                 return card;
             };
 
-            const signature = (item, index) => {
+            const signature = (item) => {
                 const { record } = item;
                 const toolSig = (record.response?.toolCalls || [])
                     .map((tc, tcIndex) => `${tc.toolCallId || ''}:${tc.toolName || ''}:${String(tc.input ?? '').length}:${record.response?.toolCallBatchIndices?.[tcIndex] ?? ''}`)
@@ -1093,7 +1219,6 @@ export function createModelTrajectorySideProvider({
                     ? `${u.inputTokens ?? ''}:${u.outputTokens ?? ''}:${u.totalTokens ?? ''}:${u.cachedInputTokens ?? ''}:${u.reasoningTokens ?? ''}:${u.estimated ? 1 : 0}:${u.rounds ?? ''}:${u.lastRound?.inputTokens ?? ''}:${u.lastRound?.outputTokens ?? ''}:${u.lastRound?.cachedInputTokens ?? ''}|${batchUsageSig}|${trSig}`
                     : `${batchUsageSig}|${trSig}`;
                 return [
-                    index,
                     record.status,
                     record.endedAt || 0,
                     record.response?.text?.length || 0,
@@ -1171,18 +1296,20 @@ export function createModelTrajectorySideProvider({
             function renderTimeline() {
                 const previousTop = scroller.scrollTop;
                 const shouldFollowTail = timeline.childElementCount === 0 && restoredScrollTop === null;
-                if (!stickToBottom && (shouldFollowTail || (restoredScrollTop === null && isScrollerVisible() && isNearBottom()))) {
+                if (!pendingScrollToActive && searchJumpTop === null && !stickToBottom && (shouldFollowTail || (restoredScrollTop === null && isScrollerVisible() && isNearBottom()))) {
                     stickToBottom = true;
                 }
                 const nextCache = new Map();
                 const fragment = doc.createDocumentFragment();
                 buildObserver?.disconnect();
                 items.forEach((item, index) => {
-                    const sig = signature(item, index);
+                    const sig = signature(item);
                     let entry = cardCache.get(item.key);
                     if (!entry || entry.sig !== sig) {
                         entry = buildCard(item, index);
                         entry.sig = sig;
+                    } else {
+                        entry.setIndex(index);
                     }
                     nextCache.set(item.key, entry);
                     fragment.appendChild(entry.el);
@@ -1201,10 +1328,10 @@ export function createModelTrajectorySideProvider({
                     });
                     updateAllRows();
                     if (isScrollerVisible()) {
-                        if (stickToBottom) {
+                        if (stickToBottom && !pendingScrollToActive && searchJumpTop === null) {
                             restoredScrollTop = null;
                             writeScrollTop(scroller.scrollHeight);
-                        } else if (restoredScrollTop !== null) {
+                        } else if (restoredScrollTop !== null && !pendingScrollToActive && searchJumpTop === null) {
                             if (items.length > 0) {
                                 const targetTop = restoredScrollTop;
                                 restoredScrollTop = null;
@@ -1233,6 +1360,8 @@ export function createModelTrajectorySideProvider({
             // ---------------------------------------------------------------- 搜索
             function clearHighlights() {
                 pendingScrollToActive = false;
+                if (highlightFrame && typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(highlightFrame);
+                highlightFrame = 0;
                 win.CSS?.highlights?.delete?.(HIGHLIGHT);
                 win.CSS?.highlights?.delete?.(HIGHLIGHT_ACTIVE);
             }
@@ -1294,17 +1423,15 @@ export function createModelTrajectorySideProvider({
                     if (rect.top < box.top || rect.bottom > box.bottom) {
                         stickToBottom = false;
                         restoredScrollTop = null;
-                        pendingProgrammaticScroll = false;
-                        scroller.scrollTop += rect.top + rect.height / 2 - (box.top + box.height / 2);
-                        knownScrollTop = scroller.scrollTop;
+                        writeScrollTop(scroller.scrollTop + (rect.top + rect.height / 2 - (box.top + box.height / 2)));
                     }
                 }
             }
             function scheduleHighlights(scrollToActive = true) {
                 pendingScrollToActive = Boolean(pendingScrollToActive || scrollToActive);
-                if (highlightFrame && typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(highlightFrame);
                 if (typeof win.requestAnimationFrame !== 'function') { applyHighlights(pendingScrollToActive); return; }
-                // 两帧：先让被展开的行排好版，再按文本位置定位；OR 合并挂起的 scrollToActive 避免流式重绘覆盖居中滚动
+                if (highlightFrame) return;
+                // 两帧：先让被展开的行排好版，再按文本位置定位；保留已在排队的帧不重置，避免高频流式下饥饿推迟
                 highlightFrame = win.requestAnimationFrame(() => { highlightFrame = win.requestAnimationFrame(() => applyHighlights(pendingScrollToActive)); });
             }
 
@@ -1327,16 +1454,20 @@ export function createModelTrajectorySideProvider({
                 renderSearchBar();
                 updateAllRows();
                 if (resetActive) searchJumpTop = keepJump && searchIndex.matches.length ? scroller.scrollTop : null;
-                scheduleHighlights(resetActive);
+                if (searchIndex.query) scheduleHighlights(resetActive);
+                else clearHighlights();
             }
 
             function openSearch() {
+                navigatorSyncArmed = false;
                 searchOpen = true;
                 searchBar.hidden = false;
                 searchInput.focus();
                 searchInput.select();
             }
             function closeSearch() {
+                cancelSearch?.();
+                cancelSearch = null;
                 if (!searchOpen && !searchQuery) return;
                 cancelSearch?.();
                 cancelSearch = null;
@@ -1363,10 +1494,17 @@ export function createModelTrajectorySideProvider({
                 const card = timeline.querySelector(`[data-trajectory-call="${CSS_escape(searchIndex.matches[clampActive()].callKey)}"]`);
                 stickToBottom = false;
                 restoredScrollTop = null;
-                pendingProgrammaticScroll = false;
-                card?.scrollIntoView?.({ block: 'nearest' });
+                suppressScrollSync = true;
+                pendingProgrammaticScroll = true;
+                try {
+                    card?.scrollIntoView?.({ block: 'nearest' });
+                } finally {
+                    suppressScrollSync = false;
+                }
                 knownScrollTop = scroller.scrollTop;
+                lastPinnedScrollTop = scroller.scrollTop;
                 searchJumpTop = scroller.scrollTop;
+                scheduleProgrammaticScrollReset();
                 scheduleHighlights();
             }
             own.listen(searchInput, 'input', () => {
@@ -1392,6 +1530,7 @@ export function createModelTrajectorySideProvider({
 
             // ---------------------------------------------------------------- 展开 / 收起
             function toggleAll() {
+                navigatorSyncArmed = false;
                 const expanded = EXPANSION_KINDS.some(name => !commands[name].expanded);
                 version += 1;
                 callVersion += 1;
@@ -1421,6 +1560,7 @@ export function createModelTrajectorySideProvider({
                 updateAllRows();
             }
             function toggleKind(name) {
+                navigatorSyncArmed = false;
                 version += 1;
                 const nextExpanded = !commands[name].expanded;
                 commands = { ...commands, [name]: { expanded: nextExpanded, version } };
@@ -1480,6 +1620,56 @@ export function createModelTrajectorySideProvider({
                 moveMenuFocus(event, [...menu.querySelectorAll('[role="menuitemcheckbox"]')]);
             });
 
+            // ---------------------------------------------------------------- 随单聊左侧提问跳转同步定位
+            function syncTurn({ userMessageId = null, assistantIds = [], conversationKey = null } = {}) {
+                if (disposed() || loading || !isTabVisible() || pinnedConversation || searchOpen) return false;
+                if (!stickToBottom && !navigatorSyncArmed) return false;
+                if (conversationKey && sessionKey && conversationKey !== sessionKey) return false;
+
+                const candidates = [
+                    ...(Array.isArray(assistantIds) ? assistantIds : []),
+                    userMessageId
+                ].filter(Boolean);
+                if (!candidates.length) return false;
+
+                let matchedItem = null;
+                for (const candidateId of candidates) {
+                    const found = items.findLast(item => item?.record?.requestId === candidateId);
+                    if (found) {
+                        matchedItem = found;
+                        break;
+                    }
+                }
+                if (!matchedItem) return false;
+
+                const entry = cardCache.get(matchedItem.key);
+                if (!entry) return false;
+
+                clearSyncHighlight();
+                transientRevealedCallId = matchedItem.record?.id || null;
+                const card = ensureCard(matchedItem.key)?.el;
+                if (!card) return false;
+                syncHighlightKey = matchedItem.key;
+                updateAllRows();
+
+                searchJumpTop = null;
+                stickToBottom = false;
+                navigatorSyncArmed = true;
+                syncScrollIgnoreUntil = Date.now() + 260;
+                restoredScrollTop = null;
+                suppressScrollSync = true;
+                pendingProgrammaticScroll = true;
+                try {
+                    card.scrollIntoView?.({ block: 'start' });
+                } finally {
+                    suppressScrollSync = false;
+                }
+                knownScrollTop = scroller.scrollTop;
+                lastPinnedScrollTop = scroller.scrollTop;
+                scheduleProgrammaticScrollReset();
+                return true;
+            }
+
             // ---------------------------------------------------------------- 定位到某次调用（来自消息的「查看调用轨迹」）
             function focusCall(requestId) {
                 const entry = items.findLast(item => item.record.requestId === requestId);
@@ -1488,13 +1678,22 @@ export function createModelTrajectorySideProvider({
                 transientRevealedCallId = entry.record.id || null;
                 const card = ensureCard(entry.key)?.el;
                 if (!card) return false;
+                navigatorSyncArmed = false;
+                clearSyncHighlight();
                 updateAllRows();
                 searchJumpTop = null;
                 stickToBottom = false;
                 restoredScrollTop = null;
-                pendingProgrammaticScroll = false;
-                card.scrollIntoView?.({ block: 'start' });
+                suppressScrollSync = true;
+                pendingProgrammaticScroll = true;
+                try {
+                    card.scrollIntoView?.({ block: 'start' });
+                } finally {
+                    suppressScrollSync = false;
+                }
                 knownScrollTop = scroller.scrollTop;
+                lastPinnedScrollTop = scroller.scrollTop;
+                scheduleProgrammaticScrollReset();
                 card.classList.add('flash');
                 if (!disposed()) own.timeout(() => card.classList.remove('flash'), 1600, 'focus-flash');
                 return true;
@@ -1519,6 +1718,8 @@ export function createModelTrajectorySideProvider({
                     callVersion = 0;
                     globalCallsExpanded = false;
                     transientRevealedCallId = null;
+                    navigatorSyncArmed = false;
+                    clearSyncHighlight();
                     const remembered = foldMemory.loadSession(sessionKey);
                     overrides = remembered.rows;
                     expandedCalls = remembered.calls;
@@ -1599,6 +1800,8 @@ export function createModelTrajectorySideProvider({
                         expandedCalls.clear();
                         expandedSubRounds.clear();
                         transientRevealedCallId = null;
+                        navigatorSyncArmed = false;
+                        clearSyncHighlight();
                         stickToBottom = true;
                         restoredScrollTop = null;
                         knownScrollTop = 0;
@@ -1630,6 +1833,8 @@ export function createModelTrajectorySideProvider({
                         expandedSubRounds.clear();
                         expandedFullRows.clear();
                         transientRevealedCallId = null;
+                        navigatorSyncArmed = false;
+                        clearSyncHighlight();
                         stickToBottom = true;
                         restoredScrollTop = null;
                         knownScrollTop = 0;
@@ -1639,6 +1844,7 @@ export function createModelTrajectorySideProvider({
             };
 
             const instance = {
+                syncTurn,
                 show: requestId => {
                     if (requestId) focusRequestId = requestId;
                     // 换了要看的会话（比如从辅助对话打开）先读那个会话，读完再定位
@@ -1648,10 +1854,7 @@ export function createModelTrajectorySideProvider({
             };
             instances.add(instance);
             own.own(() => instances.delete(instance), 'focus-request-target');
-            own.own(() => {
-                if (highlightFrame && typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(highlightFrame);
-                clearHighlights();
-            }, 'search-highlights');
+            own.own(clearHighlights, 'search-highlights');
             requestedRequestId = null;
 
             renderHeader();

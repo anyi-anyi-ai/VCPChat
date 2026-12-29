@@ -179,6 +179,20 @@ function transformContent(content, transform) {
     return content;
 }
 
+// Rendering attachment cards can seed edit IDs on both objects without
+// changing the file. Omit only those IDs from the compression snapshot.
+function compactionAttachment(attachment) {
+    if (!attachment || typeof attachment !== 'object' || Array.isArray(attachment)) return attachment;
+    const copy = { ...attachment };
+    delete copy._clientEditUid;
+    const data = copy._fileManagerData;
+    if (data && Object.hasOwn(data, '_clientEditUid')) {
+        copy._fileManagerData = { ...data };
+        delete copy._fileManagerData._clientEditUid;
+    }
+    return copy;
+}
+
 /** No mutation of the source history or the previous checkpoint's diary state. */
 export function prepareCompactionState(history = []) {
     const effective = effectiveContextHistory(history);
@@ -215,6 +229,7 @@ export function prepareCompactionState(history = []) {
             for (const key of ['name', 'tool_calls', 'tool_call_id', 'attachments']) {
                 if (entry[key] !== undefined) copy[key] = entry[key];
             }
+            if (Array.isArray(copy.attachments)) copy.attachments = copy.attachments.map(compactionAttachment);
             return copy;
         });
     });
@@ -245,30 +260,4 @@ export function validateCheckpoint(value) {
     // Report quality belongs to the prompt. Metadata, not model-authored tags,
     // owns the context boundary. Preserve every character of the returned report.
     return value;
-}
-
-
-/**
- * Cheap pre-flight digest of what a compaction is about to consume: message
- * count, distinct identifier anchors, and open-issue windows carried over
- * from the previous checkpoint. Pure local statistics surfaced to the user
- * while a compaction is running; not a gate, not an estimate of quality.
- * @param {Array} history raw chat history
- * @returns {{sourceCount: number, anchors: number, openWindows: number}}
- */
-export function summarizeCompactionInput(history = []) {
-    const effective = effectiveContextHistory(history);
-    const previousCheckpoint = (isContextCheckpoint(effective[0]) ? effective[0] : null)
-        ?.contextCompaction?.checkpoint || null;
-    let anchors = 0;
-    for (const message of effective) {
-        for (const anchorsOfKind of extractAnchors(flattenContent(message?.content)).values()) {
-            anchors += anchorsOfKind.size;
-        }
-    }
-    return {
-        sourceCount: effective.length,
-        anchors,
-        openWindows: extractOpenIssueWindows(previousCheckpoint).length,
-    };
 }

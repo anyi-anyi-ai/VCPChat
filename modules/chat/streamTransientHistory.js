@@ -19,9 +19,6 @@ export function normalizeContextUsage(usage, prefixEstimate) {
         ...(prefix !== undefined ? { prefixEstimate: prefix } : {}),
     };
 }
-const isTemporaryContext = context => (
-    context?.topicId === 'assistant_chat' || context?.topicId?.startsWith?.('voicechat_')
-);
 
 /**
  * Owns renderer-transient stream message models. This provider never performs
@@ -43,7 +40,7 @@ export function createStreamTransientHistory({ repository, currentHistory } = {}
     const readFor = async (context, visible, messageId = null) => {
         const current = cloneHistory(currentHistory.get() || []);
         const ownsPending = visible && messageId && current.some(message => message?.id === messageId);
-        if (visible || ownsPending || isTemporaryContext(context)) return current;
+        if (visible || ownsPending) return current;
         const itemId = context?.groupId || context?.agentId;
         const itemType = context?.isGroupMessage ? 'group' : 'agent';
         if (!itemId || !context?.topicId) throw new Error('Transient stream history requires item and topic identity');
@@ -89,7 +86,7 @@ export function createStreamTransientHistory({ repository, currentHistory } = {}
                 currentHistory.replace([...history, { ...placeholder, content }]);
             }
         },
-        async finalize({ messageId, context, content, assistantSegments, finishReason, usage, visible = false } = {}) {
+        async finalize({ messageId, context, content, assistantSegments, finishReason, usage, terminalMessage, visible = false, stillVisible } = {}) {
             if (disposed) return null;
             const epoch = prepareEpochs.get(messageId) || 0;
             const history = await readFor(context, visible, messageId);
@@ -106,7 +103,8 @@ export function createStreamTransientHistory({ repository, currentHistory } = {}
                 }
             }
             if (index < 0) return null;
-            const message = {
+            const message = terminalMessage ? { ...history[index], ...terminalMessage,
+                timestamp: history[index]?.timestamp ?? terminalMessage.timestamp } : {
                 ...history[index],
                 content,
                 finishReason,
@@ -117,13 +115,13 @@ export function createStreamTransientHistory({ repository, currentHistory } = {}
             else delete message.assistantSegments;
             // 上游报告的用量是压缩触发的计数基准；没有时显式清空，重生成不会沿用旧回复的用量。
             // 同时记下它覆盖的消息的本地估算，之后编辑或删除前文时据此修正。
-            message.contextUsage = normalizeContextUsage(usage, estimateHistoryPrefixTokens(history, index));
+            if (!terminalMessage) message.contextUsage = normalizeContextUsage(usage, estimateHistoryPrefixTokens(history, index));
             if (message.isGroupMessage) {
                 message.name = context?.agentName || message.name;
                 message.agentId = context?.agentId || message.agentId;
             }
             history[index] = message;
-            if (visible) currentHistory.replace(cloneHistory(history));
+            if (visible && (!stillVisible || stillVisible())) currentHistory.replace(cloneHistory(history));
             pending.delete(messageId);
             prepareEpochs.delete(messageId);
             return Object.freeze({ message: Object.freeze({ ...message }), history });

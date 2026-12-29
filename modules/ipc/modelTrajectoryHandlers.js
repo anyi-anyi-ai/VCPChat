@@ -11,6 +11,7 @@ const { ipcMain: defaultIpcMain, shell } = require('electron');
 const { createApplicationSenderGuard, resolveWindowWebContents } = require('./applicationSender');
 const { onSenderGone } = require('./senderLifetime');
 const { configureSharedRecorder, getSharedRecorder } = require('../modelTrajectory');
+const { getToolRecordReader, isValidToolRecordId } = require('../toolRecordReader');
 // initialize 可以传入领域激活器给的 ipcMain（见 domainActivator.js），不传就用 Electron 的
 let ipcMain = defaultIpcMain;
 
@@ -19,7 +20,8 @@ const CHANNELS = [
     'model-trajectory:clear',
     'model-trajectory:open-directory',
     'model-trajectory:watch',
-    'model-trajectory:unwatch'
+    'model-trajectory:unwatch',
+    'model-trajectory:get-tool-records'
 ];
 const NOTIFY_INTERVAL_MS = 100;
 const MAX_LIST_LIMIT = 500;
@@ -90,7 +92,7 @@ function releaseWatcher(sender) {
     if (watcher.refs <= 0) stopWatcher(sender);
 }
 
-function initialize({ rootDir, getMainWindow: getWindow = null, ipcMain: injectedIpcMain = null } = {}) {
+function initialize({ rootDir, getMainWindow: getWindow = null, ipcMain: injectedIpcMain = null, toolRecordReader: injectedToolRecordReader = null } = {}) {
     ipcMain = injectedIpcMain || defaultIpcMain;
     getMainWindow = typeof getWindow === 'function' ? getWindow : () => null;
     CHANNELS.forEach((channel) => ipcMain.removeHandler(channel));
@@ -154,6 +156,40 @@ function initialize({ rootDir, getMainWindow: getWindow = null, ipcMain: injecte
         if (!isAllowedSender(event)) return denied;
         releaseWatcher(event.sender);
         return { success: true };
+    });
+
+    ipcMain.handle('model-trajectory:get-tool-records', async (event, sessionKey, ids, options) => {
+        if (!isAllowedSender(event)) return denied;
+        if (!validKey(sessionKey)) return { success: false, error: '会话参数无效。' };
+        if (!Array.isArray(ids)) return { success: false, error: '记录 ID 列表参数无效。' };
+        const cleanIds = [...new Set(ids.filter(id => typeof id === 'string' && id.trim().length > 0).map(id => id.trim()))];
+        if (cleanIds.length > 1) return { success: false, error: '单次仅支持查询一条工具记录。' };
+        if (cleanIds.length === 1 && !isValidToolRecordId(cleanIds[0])) {
+            return { success: false, error: '工具记录 ID 格式无效。' };
+        }
+        try {
+            const reader = injectedToolRecordReader || getToolRecordReader();
+            if (!reader) {
+                return {
+                    success: true,
+                    data: {
+                        records: {},
+                        missingIds: cleanIds,
+                        authStatus: 'unconfigured',
+                        errorMessage: '工具记录查询尚未启用'
+                    }
+                };
+            }
+            const data = await reader.getRecords({
+                sessionKey,
+                ids: cleanIds,
+                view: options?.view === 'summary' ? 'summary' : 'detail',
+                forceRefresh: Boolean(options?.forceRefresh)
+            });
+            return { success: true, data };
+        } catch (error) {
+            return failure(error);
+        }
     });
 }
 
